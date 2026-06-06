@@ -282,7 +282,7 @@ impl MistilteinnApp {
             }
         };
 
-        // Block on fetch for now — simpler than async channel pattern.
+        // Block on fetch + external stylesheet fetch for now.
         // TODO: Use spawn + Oneshot channel to avoid blocking the event loop.
         let result = match handle.block_on(crate::network::fetch(url)) {
             Ok(html) => html,
@@ -292,7 +292,14 @@ impl MistilteinnApp {
             }
         };
 
-        let css = crate::network::extract_css(&result);
+        // Fetch external stylesheets concurrently and merge with inline CSS
+        let css = match handle.block_on(crate::network::fetch_external_css(url, &result)) {
+            Ok(c) => c,
+            Err(e) => {
+                log::warn!("Failed to fetch external CSS: {:?}", e);
+                crate::network::extract_css(&result)
+            }
+        };
 
         // Fallback default CSS if nothing extracted
         let final_css = if css.is_empty() {
