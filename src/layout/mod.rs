@@ -243,6 +243,12 @@ pub struct LayoutNode {
     pub width_percent: Option<f32>,
     pub min_width_percent: Option<f32>,
     pub max_width_percent: Option<f32>,
+    /// `height`, `min-height` and `max-height` given the same way, resolved by
+    /// [`resolve_percentage_heights`] against a containing block whose own
+    /// height is already settled.
+    pub height_percent: Option<f32>,
+    pub min_height_percent: Option<f32>,
+    pub max_height_percent: Option<f32>,
     /// `width` asked for as `min-content` / `max-content` / `fit-content`.
     /// Resolved into `explicit_width` by [`resolve_intrinsic_widths`], which
     /// runs where the box's children are already built.
@@ -394,6 +400,9 @@ impl LayoutNode {
             width_percent: None,
             min_width_percent: None,
             max_width_percent: None,
+            height_percent: None,
+            min_height_percent: None,
+            max_height_percent: None,
             width_intrinsic: None,
             line_height: crate::css::DEFAULT_LINE_HEIGHT,
             min_height: None,
@@ -689,6 +698,9 @@ where
     root_layout.width_percent = root_styles.width_percent;
     root_layout.min_width_percent = root_styles.min_width_percent;
     root_layout.max_width_percent = root_styles.max_width_percent;
+    root_layout.height_percent = root_styles.height_percent;
+    root_layout.min_height_percent = root_styles.min_height_percent;
+    root_layout.max_height_percent = root_styles.max_height_percent;
     root_layout.flex_basis = root_styles.flex_basis;
 
     // Copy grid properties
@@ -843,6 +855,9 @@ fn build_layout_children<N, F>(
                     layout_node.width_percent = child_styles.width_percent;
                     layout_node.min_width_percent = child_styles.min_width_percent;
                     layout_node.max_width_percent = child_styles.max_width_percent;
+                    layout_node.height_percent = child_styles.height_percent;
+                    layout_node.min_height_percent = child_styles.min_height_percent;
+                    layout_node.max_height_percent = child_styles.max_height_percent;
                     layout_node.width_intrinsic = child_styles.width_intrinsic;
                     layout_node.line_height = child_styles.line_height;
                     layout_node.min_height = child_styles.min_height;
@@ -1103,6 +1118,9 @@ fn build_layout_children<N, F>(
                         layout_node.width_percent = child_styles.width_percent;
                         layout_node.min_width_percent = child_styles.min_width_percent;
                         layout_node.max_width_percent = child_styles.max_width_percent;
+                        layout_node.height_percent = child_styles.height_percent;
+                        layout_node.min_height_percent = child_styles.min_height_percent;
+                        layout_node.max_height_percent = child_styles.max_height_percent;
                         layout_node.width_intrinsic = child_styles.width_intrinsic;
                         layout_node.line_height = child_styles.line_height;
                         layout_node.min_height = child_styles.min_height;
@@ -1478,6 +1496,67 @@ fn resolve_percentage_widths(parent: &mut LayoutNode, available_width: f32) {
     }
 }
 
+/// The content height this box imposes on the percentages inside it, if it
+/// imposes one at all.
+///
+/// CSS calls this a *definite* height: one settled before the contents are
+/// measured, so a child can take a fraction of it without the two defining each
+/// other in a circle. A declared length is definite; so is a percentage that
+/// has already been resolved into one by this box's own parent, since
+/// [`resolve_percentage_heights`] writes its answer into `explicit_height`.
+/// Everything else — a box as tall as whatever it holds — is not, and a
+/// percentage against it computes to `auto`.
+fn definite_content_height(node: &LayoutNode) -> Option<f32> {
+    let height = node.explicit_height?;
+    Some(match node.box_sizing {
+        // A border-box height names the outer edge, so the frame comes off to
+        // leave the content box the percentage is a share of.
+        crate::css::BoxSizing::BorderBox => {
+            (height - node.padding[0] - node.padding[2] - node.border[0] - node.border[2]).max(0.0)
+        }
+        crate::css::BoxSizing::ContentBox => height,
+    })
+}
+
+/// Turn each child's percentage height into pixels, where this box has a
+/// definite height for them to be a percentage *of*.
+///
+/// `containing_height` is that height — the content box of whatever contains
+/// these children. `None` means it is indefinite, and the percentages are left
+/// alone: `auto` is the right answer, not zero.
+///
+/// This runs top-down, one level at a time, and writes into `explicit_height`,
+/// which is what makes the next level down definite in turn. That chain is how
+/// `html, body { height: 100% }` reaches the flex container inside it.
+fn resolve_percentage_heights(parent: &mut LayoutNode, containing_height: Option<f32>) {
+    let Some(available_height) = containing_height else {
+        return;
+    };
+    for child in &mut parent.children {
+        if let Some(fraction) = child.height_percent {
+            child.explicit_height = Some((available_height * fraction).max(0.0));
+        }
+        if let Some(fraction) = child.min_height_percent {
+            child.min_height = Some((available_height * fraction).max(0.0));
+        }
+        if let Some(fraction) = child.max_height_percent {
+            child.max_height = Some((available_height * fraction).max(0.0));
+        }
+    }
+}
+
+/// Resolve the percentage heights of the document root's children against the
+/// viewport.
+///
+/// The viewport is the initial containing block, and it is the one definite
+/// height on the page that layout cannot work out for itself — every other
+/// level inherits its definiteness from the level above. Called once by the
+/// page pipeline before [`compute_layout`], because `html { height: 100% }`
+/// has nothing else to measure against.
+pub fn resolve_root_percentage_heights(root: &mut LayoutNode, viewport_height: f32) {
+    resolve_percentage_heights(root, Some(viewport_height));
+}
+
 pub fn compute_layout(
     root: &mut LayoutNode,
     page_width: f32,
@@ -1520,17 +1599,21 @@ pub fn compute_layout(
     }
 }
 
-/// Extract absolutely positioned children from the normal flow.
+/// Extract out-of-flow positioned children from the normal flow.
 /// This must run after `build_layout_children` and before `compute_layout`.
 ///
-/// Absolutely positioned elements are removed from `node.children` and stored
-/// in `node.absolute_children` so they don't participate in block or flex layout.
+/// `position: absolute` and `position: fixed` elements are removed from
+/// `node.children` and stored in `node.absolute_children` so they don't
+/// participate in block or flex layout. A fixed box that stayed in flow was
+/// google.com's blank page: its hidden side drawer is `height: 100vh`, so it
+/// ate a whole viewport of flow and pushed the logo and search box below the
+/// fold.
 pub fn extract_absolute_children(node: &mut LayoutNode) {
     // Collect absolute children by swapping them out (stable without drain_filter)
     let mut abs_children: Vec<LayoutNode> = Vec::new();
     let mut i = 0;
     while i < node.children.len() {
-        if node.children[i].position == PositionType::Absolute {
+        if node.children[i].position.is_out_of_flow() {
             abs_children.push(node.children.remove(i));
         } else {
             i += 1;
@@ -1581,16 +1664,29 @@ pub fn apply_relative_positioning(node: &mut LayoutNode) {
     }
 }
 
-/// Compute positions for absolutely positioned children relative to the containing block.
+/// Compute positions for out-of-flow positioned children relative to the
+/// containing block.
 ///
 /// The `containing_block` rect defines the content box of the nearest ancestor with
 /// `position != Static`. For static ancestors, it defaults to the initial containing block.
+///
+/// `viewport` is the window onto the page, in the page's own coordinates with
+/// the origin at the top of the document. A `position: fixed` box ignores
+/// `containing_block` and is measured against this instead — that is the only
+/// thing that separates `fixed` from `absolute` at layout time. Painting is
+/// what keeps it still while the page scrolls; see [`paint_stacking_context_in`].
 pub fn compute_absolute_positions(
     node: &mut LayoutNode,
     containing_block: Rect,
+    viewport: Rect,
     text_renderer: &mut crate::render::text::TextRenderer,
 ) {
     for abs_child in &mut node.absolute_children {
+        let containing_block = if abs_child.position == PositionType::Fixed {
+            viewport
+        } else {
+            containing_block
+        };
         // A percentage inset is a fraction of the containing block, and this is
         // the first point at which there is one to take a fraction of.
         resolve_offset_percentages(abs_child, containing_block);
@@ -1608,6 +1704,20 @@ pub fn compute_absolute_positions(
         }
         if let Some(fraction) = abs_child.max_width_percent {
             abs_child.max_width = Some((containing_block.width * fraction).max(0.0));
+        }
+
+        // An out-of-flow box's containing block is a box already laid out, so
+        // its height is definite whatever it was made of — unlike an in-flow
+        // parent, which may still be waiting on this child to find out how tall
+        // it is. That is what lets `height: 100%` fill an overlay.
+        if let Some(fraction) = abs_child.height_percent {
+            abs_child.explicit_height = Some((containing_block.height * fraction).max(0.0));
+        }
+        if let Some(fraction) = abs_child.min_height_percent {
+            abs_child.min_height = Some((containing_block.height * fraction).max(0.0));
+        }
+        if let Some(fraction) = abs_child.max_height_percent {
+            abs_child.max_height = Some((containing_block.height * fraction).max(0.0));
         }
 
         // Position based on offsets relative to containing block's content box
@@ -1746,7 +1856,7 @@ pub fn compute_absolute_positions(
                 - abs_child.border[2])
                 .max(0.0),
         );
-        compute_absolute_positions(abs_child, abs_content_box, text_renderer);
+        compute_absolute_positions(abs_child, abs_content_box, viewport, text_renderer);
     }
 
     // Walking only the absolute children meant an absolutely positioned box
@@ -1763,7 +1873,7 @@ pub fn compute_absolute_positions(
         } else {
             containing_block
         };
-        compute_absolute_positions(child, inner, text_renderer);
+        compute_absolute_positions(child, inner, viewport, text_renderer);
     }
 }
 
@@ -1847,6 +1957,7 @@ fn compute_block_children(
         return;
     }
     resolve_percentage_widths(parent, available_width);
+    resolve_percentage_heights(parent, definite_content_height(parent));
     resolve_intrinsic_widths(parent, available_width, text_renderer);
 
     // --- Separate children into block and inline runs ---
@@ -2694,6 +2805,7 @@ fn compute_grid_children(
         return;
     }
     resolve_percentage_widths(parent, available_width);
+    resolve_percentage_heights(parent, definite_content_height(parent));
     resolve_intrinsic_widths(parent, available_width, text_renderer);
 
     let tracks = if parent.grid_columns.is_empty() {
@@ -3017,6 +3129,7 @@ fn compute_flex_children(
         return;
     }
     resolve_percentage_widths(parent, available_width);
+    resolve_percentage_heights(parent, definite_content_height(parent));
     resolve_intrinsic_widths(parent, available_width, text_renderer);
 
     let is_row = matches!(
@@ -3111,10 +3224,24 @@ fn compute_flex_children(
         cross_size: f32, // Max cross-axis size in this line
     }
 
-    let container_main_size = if is_row {
-        available_width
+    // How much room the items are being packed into, along the main axis.
+    //
+    // A row's is the width it was handed. A column's is its height, which is
+    // known ahead of the contents only when it was declared — otherwise the
+    // container is as tall as whatever it ends up holding, and there is no
+    // free space for `flex-grow` to share out. `None` says exactly that.
+    //
+    // This used to be `f32::MAX` for every column, standing for "unconstrained"
+    // — and then went straight into the free-space subtraction below, so a
+    // single `flex-grow: 1` item was handed the whole of `f32::MAX`. On
+    // google.com that item is the block below the search box: it took an
+    // infinite height, `<body>` took it in turn, and every box after it was
+    // laid out at `y = f32::MAX`, where nothing is ever painted and no scroll
+    // can reach.
+    let container_main_size: Option<f32> = if is_row {
+        Some(available_width)
     } else {
-        f32::MAX // column: no fixed constraint (auto height)
+        definite_content_height(parent)
     };
 
     let mut lines: Vec<FlexLine> = Vec::new();
@@ -3138,8 +3265,7 @@ fn compute_flex_children(
         if is_wrap
             && is_row
             && !current_line_items.is_empty()
-            && container_main_size != f32::MAX
-            && tentative_main > container_main_size
+            && container_main_size.is_some_and(|limit| tentative_main > limit)
         {
             // Flush current line
             lines.push(FlexLine {
@@ -3208,7 +3334,13 @@ fn compute_flex_children(
         };
         let gap_total = main_axis_gap * gap_count as f32;
 
-        let free_space = container_main_size - total_main_in_line - gap_total;
+        // With no definite main size there is nothing to be free *of*: the
+        // container takes the size of its contents, so the contents are already
+        // exactly as big as it is.
+        let free_space = match container_main_size {
+            Some(size) => size - total_main_in_line - gap_total,
+            None => 0.0,
+        };
 
         // Distribute positive free space (flex-grow)
         if free_space > 0.0 {
@@ -3348,7 +3480,9 @@ fn compute_flex_children(
                         + parent.children[i].margin[1]
                 })
                 .sum();
-            let justify_space = (container_main_size - total_items_width).max(0.0);
+            // Row-only, so the main size is the width and always definite.
+            let justify_space =
+                (container_main_size.unwrap_or(available_width) - total_items_width).max(0.0);
 
             if justify_space > 0.0 {
                 match parent.justify_content {
@@ -5524,6 +5658,9 @@ fn generated_box(style: &ComputedValues, text: String) -> LayoutNode {
     node.width_percent = style.width_percent;
     node.min_width_percent = style.min_width_percent;
     node.max_width_percent = style.max_width_percent;
+    node.height_percent = style.height_percent;
+    node.min_height_percent = style.min_height_percent;
+    node.max_height_percent = style.max_height_percent;
     node.width_intrinsic = style.width_intrinsic;
     node.line_height = style.line_height;
     node.min_height = style.min_height;
@@ -6107,10 +6244,14 @@ fn paint_stacking_context_in(
     // whole subtree as one — the text has to travel with the background it
     // sits on — so both are done by painting the subtree and then moving what
     // came out.
-    let (dx, dy) = if root.position == PositionType::Sticky {
-        sticky_offset(root, containing, view)
-    } else {
-        (0.0, 0.0)
+    let (dx, dy) = match root.position {
+        PositionType::Sticky => sticky_offset(root, containing, view),
+        // A fixed box was laid out against the viewport at the top of the
+        // document, and the whole list is moved by `-scroll` when it is
+        // painted. Moving it the other way by the same amount is what holds it
+        // still: the two cancel, and the box lands where the viewport is.
+        PositionType::Fixed => view.scroll,
+        _ => (0.0, 0.0),
     };
     let matrix = paint_matrix(root);
 
@@ -10077,7 +10218,7 @@ mod tests {
                 .max(0.0),
         );
 
-        compute_absolute_positions(&mut root, containing_block, &mut renderer);
+        compute_absolute_positions(&mut root, containing_block, containing_block, &mut renderer);
 
         // x should be cb.x + left_offset = 25 + 20 = 45
         assert!(
@@ -10204,7 +10345,7 @@ mod tests {
         test_compute_layout(&mut root, 800.0);
 
         let containing_block = Rect::new(0.0, 0.0, 800.0, 600.0);
-        compute_absolute_positions(&mut root, containing_block, &mut renderer);
+        compute_absolute_positions(&mut root, containing_block, containing_block, &mut renderer);
 
         // The absolute child should be positioned at (30, 20)
         assert!((root.absolute_children[0].rect.x - 30.0).abs() < 1.0);
@@ -10243,7 +10384,7 @@ mod tests {
         test_compute_layout(&mut root, 800.0);
 
         let containing_block = Rect::new(0.0, 0.0, 800.0, 600.0);
-        compute_absolute_positions(&mut root, containing_block, &mut renderer);
+        compute_absolute_positions(&mut root, containing_block, containing_block, &mut renderer);
 
         // With no offsets set, defaults to (0, 0) in containing block coords
         assert!(
@@ -10944,7 +11085,7 @@ mod tests {
         place_list_markers(&mut root);
         place_inline_fragments(&mut root);
         let viewport = Rect::new(0.0, 0.0, page_width, 800.0);
-        compute_absolute_positions(&mut root, viewport, &mut renderer);
+        compute_absolute_positions(&mut root, viewport, viewport, &mut renderer);
         root
     }
 
@@ -11792,6 +11933,230 @@ mod tests {
         let w = compute_shrink_to_fit_width(&outer, 0, &mut renderer);
         assert_eq!(w, 120.0, "100px of content inside a 10px frame is 120px");
     }
+
+    // ------ `position: fixed` ------
+
+    #[test]
+    fn a_fixed_box_takes_no_room_in_the_flow() {
+        // google.com's side drawer is `position: fixed; height: 100vh`. Left
+        // in flow it ate a whole viewport and pushed the page below the fold,
+        // which is why the top page came out blank.
+        let root = laid_out(
+            "<body><div id=side></div><div id=main>MAIN</div></body>",
+            "body { margin: 0 } \
+             #side { position: fixed; top: 0; left: 0; width: 64px; height: 100vh } \
+             #main { height: 20px }",
+            800.0,
+        );
+        let main = first_box(&root, &|n| {
+            n.dom_node_id.is_some() && n.explicit_height == Some(20.0)
+        })
+        .expect("the #main box");
+        assert_eq!(
+            main.rect.y, 0.0,
+            "the fixed drawer is out of flow, so #main starts at the top"
+        );
+        assert_eq!(
+            root.children.len(),
+            1,
+            "only #main is left in the normal flow"
+        );
+        assert_eq!(root.absolute_children.len(), 1, "#side was lifted out");
+    }
+
+    #[test]
+    fn a_fixed_box_is_measured_against_the_viewport_not_its_parent() {
+        // `absolute` would measure `top` from the offset parent; `fixed`
+        // measures it from the viewport however deep in the tree it sits.
+        let root = laid_out(
+            "<body><div id=wrap><div id=pop></div></div></body>",
+            "body { margin: 0 } \
+             #wrap { position: relative; margin-top: 300px; height: 100px } \
+             #pop { position: fixed; top: 10px; left: 20px; width: 50px; height: 50px }",
+            800.0,
+        );
+        let pop = first_box(&root, &|n| n.position == PositionType::Fixed).expect("the #pop box");
+        assert_eq!(
+            (pop.rect.x, pop.rect.y),
+            (20.0, 10.0),
+            "measured from the viewport, not from #wrap at y=300"
+        );
+    }
+
+    #[test]
+    fn a_fixed_box_holds_still_while_the_page_scrolls() {
+        let root = laid_out(
+            "<body><div id=bar></div><div id=tall></div></body>",
+            "body { margin: 0 } \
+             #bar { position: fixed; top: 0; left: 0; width: 800px; height: 40px; \
+                    background-color: rgb(1, 2, 3) } \
+             #tall { height: 3000px }",
+            800.0,
+        );
+
+        let bar_top = |scroll: f32| {
+            let list = build_display_list_with_scroll(&root, (0.0, scroll), (800.0, 600.0));
+            list.iter()
+                .find_map(|entry| match &entry.item {
+                    PaintItem::Decoration(d) if d.background_color == Some([1, 2, 3, 255]) => {
+                        Some(d.y)
+                    }
+                    _ => None,
+                })
+                .expect("the fixed bar is painted")
+        };
+
+        // The list is painted with the origin moved by `-scroll`, so a box that
+        // stays on screen has to move down by exactly as much as the page moved
+        // up. Its painted y is the scroll offset itself.
+        assert_eq!(bar_top(0.0), 0.0);
+        assert_eq!(bar_top(500.0), 500.0, "still at the top of the window");
+    }
+
+    #[test]
+    fn a_fixed_box_is_blockified_like_an_absolute_one() {
+        // `position: fixed` on a `<span>` leaves no line for it to sit on.
+        let root = laid_out(
+            "<body><span id=s>x</span></body>",
+            "#s { position: fixed; top: 0; left: 0 }",
+            800.0,
+        );
+        let s = first_box(&root, &|n| n.position == PositionType::Fixed).expect("the #s box");
+        assert_eq!(s.display, DisplayType::Block);
+    }
+
+    // ------ percentage heights ------
+
+    /// `laid_out` builds from `<body>`, so it cannot show the viewport
+    /// reaching `html`. This runs the real pipeline, which can.
+    fn page_boxes(html: &str, css: &str, w: f32, h: f32) -> LayoutNode {
+        crate::page::Page::new(html, css, w, h).layout_root
+    }
+
+    #[test]
+    fn height_100_percent_chains_down_from_the_viewport() {
+        let root = page_boxes(
+            "<body><div id=x></div></body>",
+            "html, body { height: 100%; margin: 0 } #x { height: 100% }",
+            800.0,
+            600.0,
+        );
+        // The document root, <html>, <body> and #x are each 100% of the one
+        // above, and the chain starts at the viewport.
+        let mut node = &root;
+        for depth in 0..4 {
+            assert_eq!(
+                node.rect.height, 600.0,
+                "box at depth {depth} should be the full viewport height"
+            );
+            let Some(child) = node.children.first() else {
+                break;
+            };
+            node = child;
+        }
+    }
+
+    #[test]
+    fn a_percentage_height_against_an_auto_parent_stays_auto() {
+        // CSS: a percentage of an indefinite height computes to `auto`. It must
+        // not quietly become zero — that would collapse the box.
+        let root = page_boxes(
+            "<body><div id=wrap><div id=x>text</div></div></body>",
+            "body { margin: 0 } #wrap { } #x { height: 50% }",
+            800.0,
+            600.0,
+        );
+        let x = first_box(&root, &|n| n.height_percent == Some(0.5)).expect("the #x box");
+        assert!(
+            x.rect.height > 0.0,
+            "an unresolvable percentage leaves the box as tall as its text, not flat"
+        );
+        assert!(x.rect.height < 100.0, "and certainly not half the viewport");
+    }
+
+    #[test]
+    fn min_and_max_height_take_percentages_too() {
+        let root = page_boxes(
+            "<body><div id=x>text</div></body>",
+            "html, body { height: 100%; margin: 0 } #x { min-height: 25% }",
+            800.0,
+            600.0,
+        );
+        let x = first_box(&root, &|n| n.min_height_percent == Some(0.25)).expect("the #x box");
+        assert_eq!(x.rect.height, 150.0, "25% of a 600px viewport");
+    }
+
+    // ------ column flex free space ------
+
+    #[test]
+    fn flex_grow_in_a_column_fills_a_definite_height() {
+        // The column is 600 tall and holds 40 + 30 of fixed items, so the one
+        // growing item takes the 530 between them — and the last item lands at
+        // 570 rather than at f32::MAX.
+        let root = page_boxes(
+            "<body><div class=col><div class=a></div><div class=grow></div><div class=b></div></div></body>",
+            "html, body { height: 100%; margin: 0 } \
+             .col { display: flex; flex-direction: column; height: 100% } \
+             .a { height: 40px } .grow { flex-grow: 1 } .b { height: 30px }",
+            800.0,
+            600.0,
+        );
+        let col = first_box(&root, &|n| n.display == DisplayType::Flex).expect("the column");
+        assert_eq!(
+            col.children[1].rect.height, 530.0,
+            "the grower takes the rest"
+        );
+        assert_eq!(
+            col.children[2].rect.y, 570.0,
+            "and the last item follows it"
+        );
+    }
+
+    #[test]
+    fn flex_grow_in_an_auto_height_column_grows_by_nothing() {
+        // No definite height means no free space to share, so `flex-grow` has
+        // nothing to do. Handing it `f32::MAX` instead is what took the whole
+        // page to infinity.
+        let root = page_boxes(
+            "<body><div class=col><div class=a></div><div class=grow></div><div class=b></div></div></body>",
+            "body { margin: 0 } \
+             .col { display: flex; flex-direction: column } \
+             .a { height: 40px } .grow { flex-grow: 1 } .b { height: 30px }",
+            800.0,
+            600.0,
+        );
+        let col = first_box(&root, &|n| n.display == DisplayType::Flex).expect("the column");
+        assert_eq!(col.children[1].rect.height, 0.0);
+        assert_eq!(
+            col.rect.height, 70.0,
+            "the column is as tall as its contents"
+        );
+    }
+
+    #[test]
+    fn no_box_on_a_flex_page_is_laid_out_at_a_non_finite_size() {
+        // A guard rather than a case: an infinity in a rect propagates in
+        // silence, and every box after it is placed somewhere nothing is ever
+        // painted. Worth failing loudly on.
+        let root = page_boxes(
+            "<body><div class=col><div class=a></div><div class=grow></div></div></body>",
+            "html, body { height: 100%; margin: 0 } \
+             .col { display: flex; flex-direction: column; height: 100% } \
+             .a { height: 40px } .grow { flex-grow: 1 }",
+            800.0,
+            600.0,
+        );
+        fn check(node: &LayoutNode) {
+            let r = node.rect;
+            for v in [r.x, r.y, r.width, r.height] {
+                assert!(v.is_finite() && v.abs() < 1.0e7, "absurd rect {r:?}");
+            }
+            for child in node.children.iter().chain(node.absolute_children.iter()) {
+                check(child);
+            }
+        }
+        check(&root);
+    }
 }
 
 /// Compute table layout for a `display: table` or `display: inline-table` node.
@@ -11808,6 +12173,7 @@ fn compute_table_children(
         return;
     }
     resolve_percentage_widths(parent, available_width);
+    resolve_percentage_heights(parent, definite_content_height(parent));
     resolve_intrinsic_widths(parent, available_width, text_renderer);
 
     let pad_left = parent.padding[3];

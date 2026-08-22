@@ -331,6 +331,12 @@ impl Page {
         // Stage 4.5: Extract absolutely positioned children from normal flow
         crate::layout::extract_absolute_children(&mut layout_root);
 
+        // Stage 4.6: The viewport is the initial containing block, and the one
+        // definite height layout cannot work out for itself. `html { height:
+        // 100% }` is measured against it here; every level below inherits its
+        // definiteness from the level above as the layout walks down.
+        crate::layout::resolve_root_percentage_heights(&mut layout_root, view_height);
+
         // Stage 5: Compute layout positions for normal-flow children
         let mut text_renderer = crate::render::text::TextRenderer::new();
         crate::layout::compute_layout(&mut layout_root, view_width, &mut text_renderer);
@@ -361,9 +367,13 @@ impl Page {
                 - layout_root.border[2])
                 .max(0.0),
         );
+        // The window onto the page, in the page's own coordinates. `fixed`
+        // boxes are measured against this rather than against any ancestor.
+        let viewport = Rect::new(0.0, 0.0, view_width, view_height);
         crate::layout::compute_absolute_positions(
             &mut layout_root,
             containing_block,
+            viewport,
             &mut text_renderer,
         );
 
@@ -528,6 +538,7 @@ impl Page {
 
         // Re-extract absolute children and recompute layout
         crate::layout::extract_absolute_children(&mut self.layout_root);
+        crate::layout::resolve_root_percentage_heights(&mut self.layout_root, self.view_height);
         let mut text_renderer = crate::render::text::TextRenderer::new();
         crate::layout::compute_layout(&mut self.layout_root, self.view_width, &mut text_renderer);
         crate::layout::apply_relative_positioning(&mut self.layout_root);
@@ -551,9 +562,11 @@ impl Page {
                 - self.layout_root.border[2])
                 .max(0.0),
         );
+        let viewport = Rect::new(0.0, 0.0, self.view_width, self.view_height);
         crate::layout::compute_absolute_positions(
             &mut self.layout_root,
             containing_block,
+            viewport,
             &mut text_renderer,
         );
     }

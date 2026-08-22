@@ -311,15 +311,14 @@ impl ComputedValues {
     /// Take a box out of the inline world when `float` or `position` already
     /// has.
     ///
-    /// CSS calls this blockification: a floated or absolutely positioned box
+    /// CSS calls this blockification: a floated or out-of-flow positioned box
     /// is block-level whatever `display` said, because there is no line for an
-    /// inline box to sit on once it has left the flow. (`fixed` would count
-    /// too; this engine does not model it separately yet.) `.mw-logo-container` is
+    /// inline box to sit on once it has left the flow. `.mw-logo-container` is
     /// a `<span>` with `float: left` holding two `display: block` images —
     /// left inline, it gave them no block layout at all and both wordmarks
     /// were painted at the same spot, one on top of the other.
     fn blockify_if_out_of_flow(&mut self) {
-        let out_of_flow = self.float != FloatType::None || self.position == PositionType::Absolute;
+        let out_of_flow = self.float != FloatType::None || self.position.is_out_of_flow();
         if !out_of_flow {
             return;
         }
@@ -1375,9 +1374,24 @@ pub enum PositionType {
     Static,
     Relative,
     Absolute,
+    /// Out of flow like `absolute`, but measured against the viewport rather
+    /// than the nearest positioned ancestor, and painted where the viewport
+    /// puts it however far the page has scrolled.
+    Fixed,
     /// In flow like `relative`, but offset by however far its scroll container
     /// has scrolled past it, and never further than its containing block.
     Sticky,
+}
+
+impl PositionType {
+    /// Whether a box with this `position` is taken out of the normal flow.
+    ///
+    /// `absolute` and `fixed` are; the others keep their place in it. The two
+    /// differ only in what they are measured and painted against, which is a
+    /// question for layout rather than for the flow.
+    pub fn is_out_of_flow(self) -> bool {
+        matches!(self, PositionType::Absolute | PositionType::Fixed)
+    }
 }
 
 // ------ Float & Clear ------
@@ -1844,6 +1858,18 @@ pub struct ComputedValues {
     pub width_percent: Option<f32>,
     pub min_width_percent: Option<f32>,
     pub max_width_percent: Option<f32>,
+    /// `height`, `min-height` and `max-height` written as a percentage, kept
+    /// the same way.
+    ///
+    /// These resolve only against a containing block whose own height is
+    /// *definite* — CSS says a percentage of an indefinite height computes to
+    /// `auto`, which is why they cannot be settled in the cascade either.
+    /// Dropping them entirely is what left google.com's `html, body
+    /// { height: 100% }` with nothing to say: its column flex container never
+    /// learned how tall it was allowed to be.
+    pub height_percent: Option<f32>,
+    pub min_height_percent: Option<f32>,
+    pub max_height_percent: Option<f32>,
     /// The named grid areas a container declares, row by row. A `.` in the
     /// source becomes an empty name, which no item can be placed in.
     ///
@@ -2693,6 +2719,9 @@ impl Default for ComputedValues {
             width_percent: None,
             min_width_percent: None,
             max_width_percent: None,
+            height_percent: None,
+            min_height_percent: None,
+            max_height_percent: None,
             width_intrinsic: None,
             grid_template_areas: Vec::new(),
             grid_area: None,
@@ -3106,6 +3135,7 @@ impl ComputedValues {
                 self.explicit_width = self.width;
             }
             "height" => {
+                self.height_percent = parse_percentage(val);
                 self.height = parse_length(val);
                 self.explicit_height = self.height;
             }
@@ -3387,8 +3417,7 @@ impl ComputedValues {
                     "relative" => PositionType::Relative,
                     "absolute" => PositionType::Absolute,
                     "sticky" => PositionType::Sticky,
-                    // `fixed` is not implemented; treating it as static leaves
-                    // the box in flow rather than dropping it at the origin.
+                    "fixed" => PositionType::Fixed,
                     _ => PositionType::Static,
                 };
             }
@@ -3422,13 +3451,12 @@ impl ComputedValues {
                 self.max_width_percent = parse_percentage(val);
                 self.max_width = parse_length(val);
             }
-            // No percentage form: a percentage height resolves against the
-            // containing block's height, and a block whose height is `auto` —
-            // nearly all of them — makes one compute to `auto` anyway.
             "min-height" => {
+                self.min_height_percent = parse_percentage(val);
                 self.min_height = parse_length(val);
             }
             "max-height" => {
+                self.max_height_percent = parse_percentage(val);
                 self.max_height = parse_length(val);
             }
             "grid-template-columns" => {
