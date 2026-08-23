@@ -9,6 +9,7 @@ mod layout;
 mod memprof;
 mod network;
 mod page;
+mod profile;
 mod render;
 
 mod update;

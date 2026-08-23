@@ -76,6 +76,15 @@ const TOAST_GAP: f32 = 8.0;
 /// The internal page listing saved bookmarks.
 const BOOKMARKS_URL: &str = "mistilteinn://bookmarks";
 
+/// The internal page listing which sites have cookies stored.
+const COOKIES_URL: &str = "mistilteinn://cookies";
+
+/// The internal URL that throws every cookie away.
+///
+/// A separate URL rather than a button on the listing, because there is no
+/// scripting behind an internal page: a link is what the page has to work with.
+const CLEAR_COOKIES_URL: &str = "mistilteinn://cookies?clear";
+
 /// The internal URL that grants a certificate exception and retries.
 ///
 /// Reachable only from the warning page's own link, so an exception is always
@@ -123,6 +132,61 @@ fn certificate_warning_page(url: &str, host: &str, detail: &str) -> String {
     <a href="{PROCEED_INSECURE_URL}{url}" class="btn-danger">{host} にアクセスする（安全ではありません）</a>
   </div>
 </div></body></html>"#
+    )
+}
+
+/// The page listing which sites the browser is holding cookies for.
+///
+/// Names and values are not shown, only the sites and how many each has: a
+/// session cookie is the session, and printing one puts it wherever the page
+/// ends up. What the reader wants to know is what is remembered about them,
+/// and how to stop it.
+fn cookies_page(sites: &[(String, usize)], just_cleared: bool) -> String {
+    let mut rows = String::new();
+    if sites.is_empty() {
+        rows.push_str("<li class='empty'>保存されている Cookie はありません。</li>");
+    }
+    for (host, count) in sites {
+        let escaped = host
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;");
+        rows.push_str(&format!(
+            "<li><span class='host'>{escaped}</span><span class='count'>{count}</span></li>"
+        ));
+    }
+    let total: usize = sites.iter().map(|(_, count)| count).sum();
+    let notice = if just_cleared {
+        "<p class='notice'>Cookie をすべて削除しました。各サイトからはログアウトされます。</p>"
+    } else {
+        ""
+    };
+
+    format!(
+        r#"<!DOCTYPE html>
+<html><head><meta charset="UTF-8"><title>Cookie</title>
+<style>
+  body {{ background: #202124; color: #e8eaed; margin: 0; padding: 48px;
+         font-family: -apple-system, "Segoe UI", Roboto, sans-serif; }}
+  h1 {{ font-size: 22px; font-weight: 500; margin: 0 0 8px 0; }}
+  p {{ font-size: 14px; color: #9aa0a6; margin: 0 0 24px 0; }}
+  .notice {{ color: #81c995; }}
+  ul {{ list-style: none; margin: 0 0 32px 0; padding: 0; max-width: 560px; }}
+  li {{ padding: 10px 0; border-bottom: 1px solid #3c4043; font-size: 15px; }}
+  .count {{ color: #9aa0a6; font-size: 13px; float: right; }}
+  .empty {{ color: #9aa0a6; font-size: 14px; border-bottom: none; }}
+  .btn-danger {{ display: inline-block; padding: 7px 23px; font-size: 13px;
+         text-decoration: none; border-radius: 100px; background: transparent;
+         color: #f28b82; border: 1px solid #5f6368; }}
+</style></head>
+<body>
+  <h1>Cookie（{total} 件 / {site_count} サイト）</h1>
+  {notice}
+  <p>ログイン状態はここに保存されています。期限のない Cookie は終了時に消えます。</p>
+  <ul>{rows}</ul>
+  <a href="{CLEAR_COOKIES_URL}" class="btn-danger">すべて削除</a>
+</body></html>"#,
+        site_count = sites.len()
     )
 }
 
@@ -1812,8 +1876,11 @@ impl MistilteinnApp {
         self.tab_manager.set_active_tab_page(new_page);
         self.refresh_find_matches();
         // The page's own scripts have run by now, so anything they saved is
-        // written out before the browser can be closed on top of it.
+        // written out before the browser can be closed on top of it. The same
+        // goes for a `Set-Cookie` the load brought back: that is the session,
+        // and losing it means signing in again next time.
         self.local_storage.save_if_changed();
+        crate::network::save_cookies();
         self.recompose();
 
         if let Some(ref mut renderer) = self.renderer {
@@ -1879,6 +1946,28 @@ impl MistilteinnApp {
                 }
             }
             self.address_input = BOOKMARKS_URL.to_string();
+            self.load_page(&html, "");
+            self.mark_page_internal(true);
+            return;
+        }
+
+        if trimmed.eq_ignore_ascii_case(COOKIES_URL)
+            || trimmed.eq_ignore_ascii_case(CLEAR_COOKIES_URL)
+        {
+            let jar = crate::network::cookie_jar();
+            let cleared = trimmed.eq_ignore_ascii_case(CLEAR_COOKIES_URL);
+            if cleared {
+                log::info!("clearing every cookie at the user's request");
+                jar.clear();
+            }
+            let html = cookies_page(&jar.sites(), cleared);
+            if let Some(tab) = self.tab_manager.active_tab_mut() {
+                tab.url = COOKIES_URL.to_string();
+                if push_history {
+                    tab.push_history(COOKIES_URL);
+                }
+            }
+            self.address_input = COOKIES_URL.to_string();
             self.load_page(&html, "");
             self.mark_page_internal(true);
             return;
@@ -2672,8 +2761,11 @@ impl MistilteinnApp {
         self.tab_manager.set_active_tab_page(new_page);
         self.refresh_find_matches();
         // The page's own scripts have run by now, so anything they saved is
-        // written out before the browser can be closed on top of it.
+        // written out before the browser can be closed on top of it. The same
+        // goes for a `Set-Cookie` the load brought back: that is the session,
+        // and losing it means signing in again next time.
         self.local_storage.save_if_changed();
+        crate::network::save_cookies();
         self.recompose();
 
         if let Some(ref mut renderer) = self.renderer {
@@ -4500,6 +4592,8 @@ impl ApplicationHandler for MistilteinnApp {
                 // placement on finishing.
                 self.record_window_geometry();
                 self.window_geometry.save();
+                self.local_storage.save_if_changed();
+                crate::network::save_cookies();
                 event_loop.exit();
             }
             WindowEvent::Moved(_) => {
@@ -5585,6 +5679,10 @@ impl ApplicationHandler for MistilteinnApp {
     /// of a handful of bytes, and covers the exits that never pass through it.
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         self.window_geometry.save();
+        // The last page may have set a cookie after the last load finished —
+        // a redirect, an image, a script's fetch. Signing in and closing the
+        // window straight afterwards has to still leave the reader signed in.
+        crate::network::save_cookies();
     }
 }
 
@@ -6175,6 +6273,9 @@ mod tests {
         app.mark_page_internal(false);
         assert!(!app.may_navigate_to(BOOKMARKS_URL));
         assert!(!app.may_navigate_to(&format!("{PROCEED_INSECURE_URL}https://evil.example/")));
+        // Clearing the jar signs the reader out of everything; a site must not
+        // be able to do that to them.
+        assert!(!app.may_navigate_to(CLEAR_COOKIES_URL));
         assert!(
             app.may_navigate_to("https://example.com/"),
             "ordinary links are unaffected"
@@ -6184,6 +6285,30 @@ mod tests {
         assert!(
             app.may_navigate_to(BOOKMARKS_URL),
             "the browser's own pages may link to each other"
+        );
+    }
+
+    #[test]
+    fn the_cookie_page_names_the_sites_without_showing_the_cookies() {
+        let page = cookies_page(
+            &[
+                ("amazon.co.jp".to_string(), 12),
+                ("example.com".to_string(), 1),
+            ],
+            false,
+        );
+        assert!(page.contains("amazon.co.jp"));
+        assert!(
+            page.contains("13 件"),
+            "the total is what is counted: {page}"
+        );
+        assert!(page.contains(CLEAR_COOKIES_URL));
+
+        let empty = cookies_page(&[], true);
+        assert!(empty.contains("保存されている Cookie はありません"));
+        assert!(
+            empty.contains("すべて削除しました"),
+            "clearing says so rather than showing an empty list with no explanation"
         );
     }
 

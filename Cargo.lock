@@ -2955,6 +2955,8 @@ dependencies = [
  "boa_engine",
  "boa_gc",
  "bytemuck",
+ "cookie",
+ "cookie_store",
  "cssparser 0.34.0",
  "cssparser-color",
  "encoding_rs",

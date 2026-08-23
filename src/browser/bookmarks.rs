@@ -59,14 +59,7 @@ pub struct BookmarkStore {
 
 /// Where bookmarks live: alongside the rest of this app's data.
 fn default_path() -> Option<PathBuf> {
-    let base = std::env::var_os("APPDATA")
-        .or_else(|| std::env::var_os("XDG_DATA_HOME"))
-        .or_else(|| std::env::var_os("HOME"))?;
-    Some(
-        PathBuf::from(base)
-            .join("Mistilteinn")
-            .join("bookmarks.tsv"),
-    )
+    crate::profile::profile_path("bookmarks.tsv")
 }
 
 impl BookmarkStore {

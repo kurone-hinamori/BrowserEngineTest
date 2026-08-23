@@ -9,6 +9,7 @@ pub mod layout;
 pub mod memprof;
 pub mod network;
 pub mod page;
+pub mod profile;
 pub mod render;
 
 pub mod update;

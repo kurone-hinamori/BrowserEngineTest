@@ -33,6 +33,10 @@ cssparser-color = "0.3"
 
 # Async HTTP client
 reqwest = { version = "0.12", features = ["cookies", "json", "stream"] }
+# The cookie jar behind the client, held directly so it can be written to disk.
+# Both are already in the tree as reqwest's own dependencies.
+cookie_store = "0.22"
+cookie = "0.18"
 # Character encodings for non-UTF-8 pages (Shift_JIS, EUC-JP, …)
 encoding_rs = "0.8"
 tokio = { version = "1", features = ["full"] }

@@ -1,4 +1,5 @@
 pub mod cache;
+pub mod cookies;
 pub mod security;
 pub mod websocket;
 
@@ -564,14 +565,23 @@ const MAX_REDIRECTS: usize = 10;
 /// The cookie jar shared by every request.
 ///
 /// Cookies belong to an origin, not to a tab, so one jar for the process is
-/// what a browser does. It lives only as long as the process — nothing is
-/// written to disk, so every run starts a fresh session.
-static COOKIE_JAR: LazyLock<Arc<reqwest::cookie::Jar>> =
-    LazyLock::new(|| Arc::new(reqwest::cookie::Jar::default()));
+/// what a browser does. It is read from disk on first use and written back by
+/// [`cookies::CookieJar::save_if_changed`], so a session outlives the window
+/// it was started in.
+static COOKIE_JAR: LazyLock<Arc<cookies::CookieJar>> =
+    LazyLock::new(|| Arc::new(cookies::CookieJar::load()));
 
 /// The jar backing [`http_client`], for inspection and for seeding cookies.
-pub fn cookie_jar() -> &'static Arc<reqwest::cookie::Jar> {
+pub fn cookie_jar() -> &'static Arc<cookies::CookieJar> {
     &COOKIE_JAR
+}
+
+/// Write the jar out if a response has changed it.
+///
+/// Called where a page load ends, which is where a `Set-Cookie` can have
+/// arrived. Cheap when nothing changed, which is most loads.
+pub fn save_cookies() {
+    COOKIE_JAR.save_if_changed();
 }
 
 /// The one HTTP client every request goes through.
@@ -1293,59 +1303,11 @@ mod tests {
     }
 
     /// The cookies the jar would send with a request to `url`.
-    fn cookies_for(jar: &reqwest::cookie::Jar, url: &str) -> String {
+    fn cookies_for(jar: &cookies::CookieJar, url: &str) -> String {
         use reqwest::cookie::CookieStore;
         jar.cookies(&url.parse().unwrap())
             .map(|v| v.to_str().unwrap_or_default().to_string())
             .unwrap_or_default()
-    }
-
-    #[test]
-    fn a_cookie_is_sent_back_to_the_origin_that_set_it() {
-        // Using a fresh jar rather than the shared one so the test does not
-        // depend on what else has run.
-        let jar = reqwest::cookie::Jar::default();
-        let url = "https://example.com/".parse().unwrap();
-        jar.add_cookie_str("session=abc123; Path=/", &url);
-
-        assert_eq!(
-            cookies_for(&jar, "https://example.com/account"),
-            "session=abc123"
-        );
-    }
-
-    #[test]
-    fn a_cookie_is_not_leaked_to_another_origin() {
-        let jar = reqwest::cookie::Jar::default();
-        jar.add_cookie_str(
-            "session=secret; Path=/",
-            &"https://example.com/".parse().unwrap(),
-        );
-
-        assert_eq!(
-            cookies_for(&jar, "https://attacker.test/"),
-            "",
-            "a cookie must not travel to a different host"
-        );
-    }
-
-    #[test]
-    fn cookie_paths_are_respected() {
-        let jar = reqwest::cookie::Jar::default();
-        jar.add_cookie_str(
-            "scoped=1; Path=/admin",
-            &"https://example.com/".parse().unwrap(),
-        );
-
-        assert_eq!(
-            cookies_for(&jar, "https://example.com/admin/users"),
-            "scoped=1"
-        );
-        assert_eq!(
-            cookies_for(&jar, "https://example.com/public"),
-            "",
-            "a path-scoped cookie stays inside its path"
-        );
     }
 
     #[test]

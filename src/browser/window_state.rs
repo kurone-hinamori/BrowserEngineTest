@@ -50,10 +50,7 @@ impl Default for WindowGeometry {
 
 /// Where the geometry lives: alongside the rest of this app's data.
 fn default_path() -> Option<PathBuf> {
-    let base = std::env::var_os("APPDATA")
-        .or_else(|| std::env::var_os("XDG_DATA_HOME"))
-        .or_else(|| std::env::var_os("HOME"))?;
-    Some(PathBuf::from(base).join("Mistilteinn").join("window.conf"))
+    crate::profile::profile_path("window.conf")
 }
 
 impl WindowGeometry {

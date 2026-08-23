@@ -160,14 +160,7 @@ pub struct LocalStorageStore {
 
 /// Where `localStorage` is kept, beside the bookmarks.
 fn default_path() -> Option<PathBuf> {
-    let base = std::env::var_os("APPDATA")
-        .or_else(|| std::env::var_os("XDG_DATA_HOME"))
-        .or_else(|| std::env::var_os("HOME"))?;
-    Some(
-        PathBuf::from(base)
-            .join("Mistilteinn")
-            .join("localstorage.tsv"),
-    )
+    crate::profile::profile_path("localstorage.tsv")
 }
 
 impl LocalStorageStore {
