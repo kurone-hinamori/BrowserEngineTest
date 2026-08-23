@@ -4878,6 +4878,20 @@ const PLACEHOLDER_COLOR: [u8; 4] = [117, 117, 117, 255];
 /// How big a checkbox or radio button is when the page does not say.
 const TOGGLE_SIZE: f32 = 13.0;
 
+/// What a password is drawn as, one per character typed.
+///
+/// The bullet browsers use, rather than an asterisk: it is what the reader
+/// expects to see, and it does not look like a wildcard.
+const PASSWORD_BULLET: &str = "\u{2022}";
+
+/// Whether this element is a password field, whose value must never be drawn.
+fn is_password_field<N: LayoutDomNode>(node: &N) -> bool {
+    node.tag_name().to_ascii_lowercase() == "input"
+        && node
+            .get_attr("type")
+            .is_some_and(|t| t.trim().eq_ignore_ascii_case("password"))
+}
+
 /// Which kind of toggle an `<input type>` names, if it names one.
 fn toggle_kind(input_type: &str) -> Option<ToggleKind> {
     match input_type.trim().to_ascii_lowercase().as_str() {
@@ -4926,6 +4940,16 @@ where
             // not mistaken for each other.
             let value = node.get_attr("value").filter(|v| !v.is_empty());
             let placeholder = node.get_attr("placeholder").filter(|p| !p.is_empty());
+            // A password is the one value that must not be drawn. It was, in
+            // full, on every sign-in page — which is what the field's whole
+            // purpose is to prevent.
+            let value = value.map(|v| {
+                if is_password_field(node) {
+                    PASSWORD_BULLET.repeat(v.chars().count())
+                } else {
+                    v
+                }
+            });
             match (value, placeholder) {
                 (Some(value), _) => layout_node.text = Some(value),
                 (None, Some(hint)) => {

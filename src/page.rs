@@ -986,6 +986,92 @@ mod tests {
         out
     }
 
+    #[test]
+    fn a_handler_that_dies_does_not_keep_its_prevent_default() {
+        // The page asked the browser to stand aside so it could handle the
+        // click itself, and then died before it did. Standing aside anyway
+        // leaves a button that does nothing at all — which is what Amazon's
+        // sign-in button was, because its handler reaches for `setTimeout`.
+        let mut page = Page::new("<body><button id=go>go</button></body>", "", 400.0, 300.0);
+        let go = page.arena.find_by_id("go").expect("the button");
+        page.eval_script(&format!(
+            "document.__elementById({go}).addEventListener('click', function (e) {{ \
+               e.preventDefault(); \
+               missingApi(); \
+             }})"
+        ));
+
+        let outcome = page.dispatch_event_along(&[go], "click");
+        assert_eq!(outcome.fired, 1, "the handler has to have run");
+        assert!(
+            !outcome.default_prevented,
+            "a handler that threw does not get to suppress the click"
+        );
+    }
+
+    #[test]
+    fn a_handler_that_finishes_keeps_its_prevent_default() {
+        // The other half of the rule: a page that handles the click and says
+        // so is still obeyed. Only a handler that broke off loses its claim.
+        let mut page = Page::new("<body><button id=go>go</button></body>", "", 400.0, 300.0);
+        let go = page.arena.find_by_id("go").expect("the button");
+        page.eval_script(&format!(
+            "document.__elementById({go}).addEventListener('click', function (e) {{ \
+               e.preventDefault(); \
+             }})"
+        ));
+
+        let outcome = page.dispatch_event_along(&[go], "click");
+        assert_eq!(outcome.fired, 1);
+        assert!(outcome.default_prevented);
+    }
+
+    #[test]
+    fn one_broken_handler_does_not_silence_a_working_one() {
+        let mut page = Page::new("<body><button id=go>go</button></body>", "", 400.0, 300.0);
+        let go = page.arena.find_by_id("go").expect("the button");
+        page.eval_script(&format!(
+            "var el = document.__elementById({go}); \
+             el.addEventListener('click', function (e) {{ e.preventDefault(); missingApi(); }}); \
+             el.addEventListener('click', function (e) {{ e.preventDefault(); }});"
+        ));
+
+        let outcome = page.dispatch_event_along(&[go], "click");
+        assert_eq!(outcome.fired, 2);
+        assert!(
+            outcome.default_prevented,
+            "the handler that finished still speaks for itself"
+        );
+    }
+
+    #[test]
+    fn a_password_is_never_drawn() {
+        let mut page = Page::new(
+            "<body><input id=pw type=password><input id=user type=text></body>",
+            "",
+            400.0,
+            300.0,
+        );
+        let pw = page.arena.find_by_id("pw").expect("the password field");
+        let user = page.arena.find_by_id("user").expect("the text field");
+        page.set_input_value_and_recompute(pw, "hunter2");
+        page.set_input_value_and_recompute(user, "haine");
+
+        let drawn = laid_out_text(&page);
+        assert!(
+            !drawn.iter().any(|t| t.contains("hunter2")),
+            "the password was painted onto the page: {drawn:?}"
+        );
+        assert!(
+            drawn.iter().any(|t| t == "•••••••"),
+            "it should be shown as one bullet per character: {drawn:?}"
+        );
+        assert!(
+            drawn.iter().any(|t| t == "haine"),
+            "an ordinary field is still shown: {drawn:?}"
+        );
+    }
+
     /// Vector prints an external link's target after it, built out of the
     /// element's own `href`. The generated box has to read the attribute off
     /// the element it hangs from, not off the box being generated.

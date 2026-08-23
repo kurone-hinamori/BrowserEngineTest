@@ -820,9 +820,20 @@ globalThis.__dispatchEvent = function (nodeId, type, detail) {
     for (var i = 0; i < ls.length; i++) {
         if (ls[i][0] === nodeId && ls[i][1] === t) {
             fired++;
+            // A handler that dies partway through does not get to keep its
+            // preventDefault. It asked the browser to stand aside so it could
+            // do the job itself, and then it did not do the job — following the
+            // markup is the better answer than doing nothing at all. This
+            // engine's JavaScript is incomplete enough that a page's own submit
+            // path routinely dies on a missing API, and honouring the
+            // preventDefault it had already called turns a working button into
+            // a dead one.
+            var preventedBefore = prevented;
             try {
                 ls[i][2].call(event.target, event);
             } catch (e) {
+                prevented = preventedBefore;
+                event.defaultPrevented = preventedBefore;
                 console.error('event handler threw: ' + e);
             }
         }

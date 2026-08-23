@@ -4891,23 +4891,37 @@ impl ApplicationHandler for MistilteinnApp {
                                                 // the form it belongs to, and says
                                                 // which button did it — "save" and
                                                 // "delete" are often one form.
-                                                if !script_outcome.default_prevented {
-                                                    form_to_submit = dom_path
-                                                        .iter()
-                                                        .rev()
-                                                        .find(|&&node_id| {
-                                                            crate::html::form::is_submit_control(
-                                                                &page.arena,
-                                                                node_id,
-                                                            )
-                                                        })
-                                                        .and_then(|&node_id| {
-                                                            form_submission_for(
-                                                                page,
-                                                                node_id,
-                                                                Some(node_id),
-                                                            )
-                                                        });
+                                                let pressed =
+                                                    dom_path.iter().rev().find(|&&node_id| {
+                                                        crate::html::form::is_submit_control(
+                                                            &page.arena,
+                                                            node_id,
+                                                        )
+                                                    });
+                                                if let Some(&node_id) = pressed {
+                                                    // A button that does nothing is the
+                                                    // hardest thing to report, so the one
+                                                    // case where we deliberately drop the
+                                                    // press says so out loud.
+                                                    if script_outcome.default_prevented {
+                                                        log::info!(
+                                                            "a submit button was pressed, but a \
+                                                             page script called preventDefault; \
+                                                             the form was not sent"
+                                                        );
+                                                    } else {
+                                                        form_to_submit = form_submission_for(
+                                                            page,
+                                                            node_id,
+                                                            Some(node_id),
+                                                        );
+                                                        if form_to_submit.is_none() {
+                                                            log::warn!(
+                                                                "a submit button was pressed but \
+                                                                 belongs to no form; nothing to send"
+                                                            );
+                                                        }
+                                                    }
                                                 }
 
                                                 let mut clicked_input = None;
