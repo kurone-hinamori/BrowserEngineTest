@@ -1855,6 +1855,14 @@ pub struct ComputedValues {
     /// ruinous on a flex item: `width: 100%` fell back to the item's content
     /// size, which is how ja.wikipedia.org's 1580px header came out 300px wide
     /// with its text wrapping one character per line.
+    /// Padding given as a percentage, in the usual top/right/bottom/left order.
+    ///
+    /// Kept apart from `padding` because it cannot be resolved here: every one
+    /// of the four resolves against the containing block's *width*, which is
+    /// the layout engine's to know. That rule is what makes the aspect-ratio
+    /// box work — `padding-top: 125%` reserves a box five units tall for every
+    /// four it is wide, and every image on a search results page sits in one.
+    pub padding_percent: [Option<f32>; 4],
     pub width_percent: Option<f32>,
     pub min_width_percent: Option<f32>,
     pub max_width_percent: Option<f32>,
@@ -2716,6 +2724,7 @@ impl Default for ComputedValues {
             explicit_height: None,
             min_width: None,
             max_width: None,
+            padding_percent: [None; 4],
             width_percent: None,
             min_width_percent: None,
             max_width_percent: None,
@@ -3182,26 +3191,32 @@ impl ComputedValues {
             }
             "padding" => {
                 self.padding = parse_box_four(val, self.padding);
+                self.padding_percent =
+                    parse_box_four_generic(val, [None; 4], |part| Some(parse_percentage(part)));
             }
             "padding-top" => {
                 if let Some(v) = parse_length(val) {
                     self.padding[0] = v;
                 }
+                self.padding_percent[0] = parse_percentage(val);
             }
             "padding-right" => {
                 if let Some(v) = parse_length(val) {
                     self.padding[1] = v;
                 }
+                self.padding_percent[1] = parse_percentage(val);
             }
             "padding-bottom" => {
                 if let Some(v) = parse_length(val) {
                     self.padding[2] = v;
                 }
+                self.padding_percent[2] = parse_percentage(val);
             }
             "padding-left" => {
                 if let Some(v) = parse_length(val) {
                     self.padding[3] = v;
                 }
+                self.padding_percent[3] = parse_percentage(val);
             }
             "background-color" => {
                 if let Some(color) = parse_color_value(val) {
@@ -3274,21 +3289,14 @@ impl ComputedValues {
                 }
             }
             "flex-direction" => {
-                self.flex_direction = match val {
-                    "row" => FlexDirection::Row,
-                    "column" => FlexDirection::Column,
-                    "row-reverse" => FlexDirection::RowReverse,
-                    "column-reverse" => FlexDirection::ColumnReverse,
-                    _ => self.flex_direction,
-                };
+                if let Some(direction) = parse_flex_direction(val) {
+                    self.flex_direction = direction;
+                }
             }
             "flex-wrap" => {
-                self.flex_wrap = match val {
-                    "nowrap" => FlexWrap::NoWrap,
-                    "wrap" => FlexWrap::Wrap,
-                    "wrap-reverse" => FlexWrap::WrapReverse,
-                    _ => self.flex_wrap,
-                };
+                if let Some(wrap) = parse_flex_wrap(val) {
+                    self.flex_wrap = wrap;
+                }
             }
             "justify-content" => {
                 self.justify_content = match val {
@@ -3329,6 +3337,17 @@ impl ComputedValues {
             }
             "flex" => {
                 parse_flex_shorthand(&mut self, val, ctx);
+            }
+            "flex-flow" => {
+                // The direction and the wrapping in one, in either order, with
+                // either one left out.
+                for part in val.split_whitespace() {
+                    if let Some(direction) = parse_flex_direction(part) {
+                        self.flex_direction = direction;
+                    } else if let Some(wrap) = parse_flex_wrap(part) {
+                        self.flex_wrap = wrap;
+                    }
+                }
             }
             "align-content" => {
                 self.align_content = parse_align_content(val);
@@ -3940,6 +3959,7 @@ const SUPPORTED_PROPERTIES: &[&str] = &[
     "flex",
     "flex-basis",
     "flex-direction",
+    "flex-flow",
     "flex-grow",
     "flex-shrink",
     "flex-wrap",
@@ -4645,6 +4665,27 @@ fn parse_flex_basis(s: &str, ctx: LengthContext) -> FlexBasis {
 }
 
 /// Parse the flex shorthand property: "flex: <grow> <shrink>? <basis>?"
+/// Which way a flex container's main axis runs, if this names one.
+fn parse_flex_direction(value: &str) -> Option<FlexDirection> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "row" => Some(FlexDirection::Row),
+        "column" => Some(FlexDirection::Column),
+        "row-reverse" => Some(FlexDirection::RowReverse),
+        "column-reverse" => Some(FlexDirection::ColumnReverse),
+        _ => None,
+    }
+}
+
+/// Whether a flex container wraps, if this names it.
+fn parse_flex_wrap(value: &str) -> Option<FlexWrap> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "nowrap" => Some(FlexWrap::NoWrap),
+        "wrap" => Some(FlexWrap::Wrap),
+        "wrap-reverse" => Some(FlexWrap::WrapReverse),
+        _ => None,
+    }
+}
+
 fn parse_flex_shorthand(self_vals: &mut ComputedValues, val: &str, ctx: LengthContext) {
     let parts: Vec<&str> = split_components(val.trim());
 

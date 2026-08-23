@@ -184,6 +184,15 @@ fn dump_node(page: &Page, node: &LayoutNode, depth: usize, max_depth: usize, out
         node.overflow,
         indent = depth * 2
     ));
+    // A flex box's two axes decide where everything under it goes, and a
+    // container laid out along the wrong one looks like a hundred misplaced
+    // boxes rather than one wrong property.
+    if format!("{:?}", node.display).contains("Flex") {
+        out.push_str(&format!(
+            " dir={:?} wrap={:?}",
+            node.flex_direction, node.flex_wrap
+        ));
+    }
     if let Some(src) = &node.image_src {
         let short: String = src.chars().take(40).collect();
         out.push_str(&format!(" img={short:?}"));

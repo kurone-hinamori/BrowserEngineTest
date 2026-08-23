@@ -240,6 +240,8 @@ pub struct LayoutNode {
     /// `width`, `min-width` and `max-width` given as a fraction of the
     /// containing block, resolved once its width is known. See
     /// [`resolve_percentage_widths`].
+    /// Padding declared as a percentage; see `ComputedValues::padding_percent`.
+    pub padding_percent: [Option<f32>; 4],
     pub width_percent: Option<f32>,
     pub min_width_percent: Option<f32>,
     pub max_width_percent: Option<f32>,
@@ -397,6 +399,7 @@ impl LayoutNode {
             flex_basis: FlexBasis::Auto,
             box_sizing: BoxSizing::ContentBox,
             explicit_width: None,
+            padding_percent: [None; 4],
             width_percent: None,
             min_width_percent: None,
             max_width_percent: None,
@@ -760,6 +763,7 @@ where
     root_layout.explicit_height = root_styles.explicit_height;
     root_layout.min_width = root_styles.min_width;
     root_layout.max_width = root_styles.max_width;
+    root_layout.padding_percent = root_styles.padding_percent;
     root_layout.width_percent = root_styles.width_percent;
     root_layout.min_width_percent = root_styles.min_width_percent;
     root_layout.max_width_percent = root_styles.max_width_percent;
@@ -909,6 +913,7 @@ fn build_layout_children<N, F>(
                     layout_node.explicit_height = child_styles.explicit_height;
                     layout_node.min_width = child_styles.min_width;
                     layout_node.max_width = child_styles.max_width;
+                    layout_node.padding_percent = child_styles.padding_percent;
                     layout_node.width_percent = child_styles.width_percent;
                     layout_node.min_width_percent = child_styles.min_width_percent;
                     layout_node.max_width_percent = child_styles.max_width_percent;
@@ -1497,6 +1502,16 @@ fn clamped_height(node: &LayoutNode, height: f32) -> f32 {
 
 fn resolve_percentage_widths(parent: &mut LayoutNode, available_width: f32) {
     for child in &mut parent.children {
+        // All four paddings take their percentage from the containing block's
+        // *width* — the top and bottom ones too. It reads like a mistake and is
+        // not: it is what lets a box reserve a share of its own width as height,
+        // which is how a page holds space for a picture whose size it does not
+        // know yet.
+        for side in 0..4 {
+            if let Some(fraction) = child.padding_percent[side] {
+                child.padding[side] = (available_width * fraction).max(0.0);
+            }
+        }
         if let Some(fraction) = child.width_percent {
             let width = (available_width * fraction).max(0.0);
             child.explicit_width = Some(width);
@@ -3130,6 +3145,76 @@ fn compute_flex_cross_size(item: &LayoutNode) -> f32 {
         + item.border[2]
 }
 
+/// Place a flex line's items across the line, per `align-items` / `align-self`.
+///
+/// `container_cross` is how tall the line is. `moved_after_layout` says whether
+/// the items already hold a laid-out subtree — a line aligned before its
+/// contents exist can simply be moved, but one aligned afterwards has to take
+/// its descendants along.
+fn align_items_in_line(
+    parent: &mut LayoutNode,
+    item_indices: &[usize],
+    container_cross: f32,
+    moved_after_layout: bool,
+) {
+    for &i in item_indices {
+        let effective_align = match parent.children[i].align_self {
+            Some(crate::css::AlignSelf::Auto) | None => match parent.align_items {
+                AlignItems::Stretch => crate::css::AlignSelf::Stretch,
+                AlignItems::FlexStart => crate::css::AlignSelf::FlexStart,
+                AlignItems::FlexEnd => crate::css::AlignSelf::FlexEnd,
+                AlignItems::Center => crate::css::AlignSelf::Center,
+            },
+            Some(s) => s,
+        };
+
+        let shift = |child: &mut LayoutNode, offset: f32| {
+            if offset <= 0.0 {
+                return;
+            }
+            if moved_after_layout {
+                translate_subtree(child, offset);
+            } else {
+                child.rect.y += offset;
+            }
+        };
+
+        match effective_align {
+            crate::css::AlignSelf::Stretch => {
+                let stretch_h =
+                    (container_cross - parent.children[i].margin[0] - parent.children[i].margin[2])
+                        .max(0.0);
+                if matches!(parent.children[i].flex_basis, FlexBasis::Auto)
+                    || parent.children[i].rect.height <= 0.0
+                {
+                    // Only stretch items without explicit height
+                } else {
+                    let current = parent.children[i].rect.height;
+                    parent.children[i].rect.height = stretch_h.max(current);
+                }
+            }
+            crate::css::AlignSelf::FlexStart | crate::css::AlignSelf::Auto => {} // already at top
+            crate::css::AlignSelf::FlexEnd => {
+                let offset = container_cross
+                    - parent.children[i].rect.height
+                    - parent.children[i].margin[0]
+                    - parent.children[i].margin[2];
+                shift(&mut parent.children[i], offset);
+            }
+            crate::css::AlignSelf::Center => {
+                let used = parent.children[i].rect.height
+                    + parent.children[i].margin[0]
+                    + parent.children[i].margin[2];
+                let offset = (container_cross - used) / 2.0;
+                shift(&mut parent.children[i], offset);
+            }
+            crate::css::AlignSelf::Baseline => {
+                // Baseline fallback to start for now
+            }
+        }
+    }
+}
+
 /// Layout flex children according to CSS Flexbox spec (multi-line support).
 fn compute_flex_children(
     parent: &mut LayoutNode,
@@ -3187,16 +3272,29 @@ fn compute_flex_children(
             child.margin[0] + child.margin[2] // top + bottom
         };
 
+        // A declared size stands in for the basis, but only the one along the
+        // main axis: a column's main axis is vertical, so it is the height that
+        // says how tall the item is, not the width.
+        //
+        // Taking the width either way is what stacked Amazon's navigation bar
+        // 1565px apart — the width of the page, read as a height. The bar is
+        // `flex-flow: column nowrap` with `height: 60px` on each row.
+        let explicit_main = if is_row {
+            child.explicit_width.map(|w| match child.box_sizing {
+                BoxSizing::BorderBox => (w - child.padding[1] - child.padding[3]).max(0.0),
+                BoxSizing::ContentBox => w,
+            })
+        } else {
+            child.explicit_height.map(|h| match child.box_sizing {
+                BoxSizing::BorderBox => (h - child.padding[0] - child.padding[2]).max(0.0),
+                BoxSizing::ContentBox => h,
+            })
+        };
+
         let basis = match child.flex_basis {
             FlexBasis::Auto => {
-                // Use explicit width if set, accounting for box-sizing
-                if let Some(explicit_w) = child.explicit_width {
-                    match child.box_sizing {
-                        BoxSizing::BorderBox => {
-                            (explicit_w - child.padding[1] - child.padding[3]).max(0.0)
-                        }
-                        BoxSizing::ContentBox => explicit_w,
-                    }
+                if let Some(explicit) = explicit_main {
+                    explicit
                 } else {
                     // Content-based sizing
                     if is_row && child.rect.width > 0.0 {
@@ -3236,6 +3334,12 @@ fn compute_flex_children(
     struct FlexLine {
         item_indices: Vec<usize>,
         cross_size: f32, // Max cross-axis size in this line
+        /// Where the line's cross-axis edge was put in step 5.
+        ///
+        /// Only a wrapped row needs it, and only to move the line afterwards:
+        /// `cross_size` is a guess until the items have been laid out, so the
+        /// second and later lines start out in the wrong place.
+        cross_start: f32,
     }
 
     // How much room the items are being packed into, along the main axis.
@@ -3285,6 +3389,7 @@ fn compute_flex_children(
             lines.push(FlexLine {
                 item_indices: std::mem::take(&mut current_line_items),
                 cross_size: current_line_cross_size,
+                cross_start: 0.0,
             });
             current_line_main_used = 0.0;
             current_line_cross_size = 0.0;
@@ -3307,6 +3412,7 @@ fn compute_flex_children(
         lines.push(FlexLine {
             item_indices: current_line_items,
             cross_size: current_line_cross_size,
+            cross_start: 0.0,
         });
     }
 
@@ -3424,7 +3530,8 @@ fn compute_flex_children(
     // along by the height of the one before it.
     let mut current_cross_pos = if is_row { parent_y } else { parent_x };
 
-    for line in &lines {
+    for line in &mut lines {
+        line.cross_start = current_cross_pos;
         let mut current_main_pos = if !is_row {
             // A column's height is auto, so `column-reverse` has no bottom edge
             // to count back from and starts at the top like any other column.
@@ -3535,59 +3642,13 @@ fn compute_flex_children(
     }
 
     // --- Step 7: Apply align-items / align-self per line (cross-axis alignment within each line) ---
-    if is_row {
+    //
+    // A wrapped container is aligned in step 9b instead, once its items have
+    // been laid out and the lines are the height they really are. Aligning
+    // against the guess and again against the truth would move things twice.
+    if is_row && lines.len() == 1 {
         for line in &lines {
-            let container_cross = line.cross_size;
-            for &i in &line.item_indices {
-                let effective_align = match parent.children[i].align_self {
-                    Some(crate::css::AlignSelf::Auto) | None => match parent.align_items {
-                        AlignItems::Stretch => crate::css::AlignSelf::Stretch,
-                        AlignItems::FlexStart => crate::css::AlignSelf::FlexStart,
-                        AlignItems::FlexEnd => crate::css::AlignSelf::FlexEnd,
-                        AlignItems::Center => crate::css::AlignSelf::Center,
-                    },
-                    Some(s) => s,
-                };
-
-                match effective_align {
-                    crate::css::AlignSelf::Stretch => {
-                        let stretch_h = (container_cross
-                            - parent.children[i].margin[0]
-                            - parent.children[i].margin[2])
-                            .max(0.0);
-                        if matches!(parent.children[i].flex_basis, FlexBasis::Auto)
-                            || parent.children[i].rect.height <= 0.0
-                        {
-                            // Only stretch items without explicit height
-                        } else {
-                            let current = parent.children[i].rect.height;
-                            parent.children[i].rect.height = stretch_h.max(current);
-                        }
-                    }
-                    crate::css::AlignSelf::FlexStart | crate::css::AlignSelf::Auto => {} // already at top
-                    crate::css::AlignSelf::FlexEnd => {
-                        let offset = container_cross
-                            - parent.children[i].rect.height
-                            - parent.children[i].margin[0]
-                            - parent.children[i].margin[2];
-                        if offset > 0.0 {
-                            parent.children[i].rect.y += offset;
-                        }
-                    }
-                    crate::css::AlignSelf::Center => {
-                        let used = parent.children[i].rect.height
-                            + parent.children[i].margin[0]
-                            + parent.children[i].margin[2];
-                        let offset = (container_cross - used) / 2.0;
-                        if offset > 0.0 {
-                            parent.children[i].rect.y += offset;
-                        }
-                    }
-                    crate::css::AlignSelf::Baseline => {
-                        // Baseline fallback to start for now
-                    }
-                }
-            }
+            align_items_in_line(parent, &line.item_indices, line.cross_size, false);
         }
     }
 
@@ -3753,6 +3814,84 @@ fn compute_flex_children(
             }
         }
         clamp_height(child);
+    }
+
+    // --- Step 9b: Re-stack wrapped lines, now that the items have a real height ---
+    //
+    // A line is as tall as its tallest item, and an item's height is not known
+    // until its own contents have been laid out — which only happened in step
+    // 9. Until then all there was to go on was `compute_flex_cross_size`, an
+    // estimate made from the item's own box.
+    //
+    // On a search results page the estimate is far too small: every card was
+    // measured at a couple of hundred pixels, so each row of results was
+    // placed a couple of hundred pixels below the last, and the rows landed on
+    // top of each other. Amazon's results overlapped by more than half a card.
+    //
+    // A single line never needed this — its cross size is the container's, not
+    // its items' — so only a wrapped one is touched, and the common case is
+    // left exactly as it was.
+    if is_row && lines.len() > 1 {
+        // The first line keeps its place; the walk from there is the same one
+        // step 5 made, only with the sizes it should have had.
+        let mut cross_pos = lines[0].cross_start;
+
+        for line in &mut lines {
+            line.cross_size = line
+                .item_indices
+                .iter()
+                .map(|&i| {
+                    let child = &parent.children[i];
+                    child.rect.height + child.margin[0] + child.margin[2]
+                })
+                .fold(0.0f32, f32::max);
+
+            let delta = cross_pos - line.cross_start;
+            if delta != 0.0 {
+                for &i in &line.item_indices {
+                    // The whole subtree moves: an item's descendants were laid
+                    // out at absolute coordinates while it sat in the wrong
+                    // place, and they have to come with it.
+                    translate_subtree(&mut parent.children[i], delta);
+                }
+                line.cross_start = cross_pos;
+            }
+
+            let step = line.cross_size + cross_axis_gap;
+            if is_wrap_reverse {
+                cross_pos -= step;
+            } else {
+                cross_pos += step;
+            }
+        }
+
+        for line in &lines {
+            align_items_in_line(parent, &line.item_indices, line.cross_size, true);
+        }
+    }
+
+    // --- Step 9c: Re-stack a column whose items were only ever estimated ---
+    //
+    // A column's main axis is vertical, so an item's main size is its height —
+    // and, unless it declared one, that is another guess made before the item
+    // had any contents. When the column has no height of its own there is no
+    // free space to hand out either, so the guess is the whole answer and
+    // every item below the first inherits its error.
+    //
+    // Amazon's navigation is the case in hand: `#nav-main` was guessed at 984
+    // pixels tall and laid out at 39, so everything under it sat 945 pixels too
+    // low and the header claimed a thousand pixels of the page.
+    //
+    // A column with a declared height is left alone: there the sizes came from
+    // `flex-grow` and `flex-shrink` sharing out real free space, which is an
+    // answer rather than a guess.
+    if !is_row && !is_reverse && container_main_size.is_none() {
+        let mut main_pos = parent_y;
+        for child in &mut parent.children {
+            let desired = main_pos + child.margin[0];
+            translate_subtree(child, desired - child.rect.y);
+            main_pos += child.rect.height + child.margin[0] + child.margin[2] + main_axis_gap;
+        }
     }
 
     // --- Step 10: Update parent height based on all children extent ---
@@ -5896,6 +6035,15 @@ pub fn apply_intrinsic_image_sizes(
 pub fn content_extent(root: &LayoutNode) -> (f32, f32) {
     fn walk(node: &LayoutNode, max_x: &mut f32, max_y: &mut f32) {
         if matches!(node.display, DisplayType::None) {
+            return;
+        }
+
+        // A fixed box is glued to the window, so scrolling never brings any
+        // more of it into view and it adds nothing to scroll over. Amazon
+        // parks its cart flyout just off the right edge; counting it gave the
+        // page 220px of horizontal scroll leading to a panel that would not
+        // have moved anyway.
+        if node.position == PositionType::Fixed {
             return;
         }
 
@@ -12294,6 +12442,231 @@ mod tests {
     /// reaching `html`. This runs the real pipeline, which can.
     fn page_boxes(html: &str, css: &str, w: f32, h: f32) -> LayoutNode {
         crate::page::Page::new(html, css, w, h).layout_root
+    }
+
+    /// Words enough to wrap several times in a narrow column.
+    ///
+    /// Wrapping is the thing the pre-layout estimate cannot see: it measures a
+    /// run of text as one line, because it does not yet know how wide the box
+    /// will be. A card whose title wraps to four lines is measured at one, and
+    /// that is where the error comes from on a real page.
+    const WRAPPING_TEXT: &str = "a long product title that has to wrap across \
+        several lines inside a narrow card because there is no room for it";
+
+    #[test]
+    fn a_wrapped_line_is_as_tall_as_its_items_turned_out_to_be() {
+        // Four cards, two to a line, and the second holds text that wraps —
+        // so its real height is several times the guess made before layout.
+        // The line has to be as tall as what the cards became.
+        //
+        // This is Amazon's search results: every card was measured at a
+        // fraction of its real height, so each row of results was drawn on top
+        // of the one above it, overlapping by more than half a card.
+        let root = page_boxes(
+            &format!(
+                "<body><div id=grid>\
+                   <div class=card>one</div>\
+                   <div class=card>{WRAPPING_TEXT}</div>\
+                   <div class=card>three</div>\
+                   <div class=card>four</div>\
+                 </div></body>"
+            ),
+            "body { margin: 0 } \
+             #grid { display: flex; flex-wrap: wrap; width: 200px } \
+             .card { width: 100px }",
+            400.0,
+            600.0,
+        );
+
+        let grid = first_box(&root, &|n| matches!(n.display, DisplayType::Flex))
+            .expect("the flex container");
+        let cards = &grid.children;
+        assert_eq!(cards.len(), 4, "four cards, two to a line");
+
+        let first_line_bottom = (0..2)
+            .map(|i| cards[i].rect.y + cards[i].rect.height)
+            .fold(0.0f32, f32::max);
+        let second_line_top = cards[2].rect.y.min(cards[3].rect.y);
+
+        assert!(
+            cards[1].rect.height > cards[0].rect.height * 2.0,
+            "the fixture is wrong: the wrapping card ({}px) has to be much \
+             taller than the one-word one ({}px)",
+            cards[1].rect.height,
+            cards[0].rect.height
+        );
+        assert!(
+            second_line_top >= first_line_bottom - 0.5,
+            "the second line starts at y{second_line_top}, inside a first line \
+             that reaches y{first_line_bottom}"
+        );
+    }
+
+    #[test]
+    fn flex_flow_sets_the_direction_and_the_wrapping() {
+        // Amazon's navigation is `flex-flow: column nowrap`. Ignoring the
+        // shorthand left it a row, and the header ran 700px off the side of
+        // the page with the search box crushed to nothing.
+        let root = page_boxes(
+            "<body><div id=bar><div class=r>a</div><div class=r>b</div></div></body>",
+            "body { margin: 0 } \
+             #bar { display: flex; flex-flow: column nowrap } \
+             .r { height: 30px }",
+            800.0,
+            600.0,
+        );
+        let bar = first_box(&root, &|n| matches!(n.display, DisplayType::Flex))
+            .expect("the flex container");
+        assert_eq!(bar.flex_direction, FlexDirection::Column);
+        assert_eq!(bar.flex_wrap, FlexWrap::NoWrap);
+        // Stacked, not side by side.
+        assert!(bar.children[1].rect.y >= bar.children[0].rect.y + 30.0 - 0.5);
+        assert_eq!(bar.children[0].rect.x, bar.children[1].rect.x);
+    }
+
+    #[test]
+    fn flex_flow_takes_its_two_halves_in_either_order() {
+        for value in ["wrap column", "column wrap"] {
+            let root = page_boxes(
+                "<body><div id=bar><div>a</div></div></body>",
+                &format!("#bar {{ display: flex; flex-flow: {value} }}"),
+                800.0,
+                600.0,
+            );
+            let bar = first_box(&root, &|n| matches!(n.display, DisplayType::Flex))
+                .expect("the flex container");
+            assert_eq!(bar.flex_direction, FlexDirection::Column, "for {value:?}");
+            assert_eq!(bar.flex_wrap, FlexWrap::Wrap, "for {value:?}");
+        }
+    }
+
+    #[test]
+    fn a_columns_item_is_as_tall_as_its_height_says_not_as_wide_as_its_width() {
+        // A column's main axis is vertical, so a declared `height` is what
+        // sizes an item along it. Reading the width instead put Amazon's
+        // navigation rows a page-width apart — 1565px of empty header.
+        let root = page_boxes(
+            "<body><div id=bar>\
+               <div class=r>a</div><div class=r>b</div><div class=r>c</div>\
+             </div></body>",
+            "body { margin: 0 } \
+             #bar { display: flex; flex-direction: column } \
+             .r { height: 30px; width: 700px }",
+            800.0,
+            600.0,
+        );
+        let bar = first_box(&root, &|n| matches!(n.display, DisplayType::Flex))
+            .expect("the flex container");
+        for (index, row) in bar.children.iter().enumerate() {
+            assert!(
+                (row.rect.y - index as f32 * 30.0).abs() < 0.5,
+                "row {index} sits at y{} rather than y{}",
+                row.rect.y,
+                index as f32 * 30.0
+            );
+        }
+        assert!(
+            (bar.rect.height - 90.0).abs() < 1.0,
+            "the column is {}px tall, not 90",
+            bar.rect.height
+        );
+    }
+
+    #[test]
+    fn an_auto_column_stacks_its_items_by_what_they_grew_to() {
+        // No declared heights: each row is as tall as its own contents, and
+        // the middle one's text wraps. Stacking by the guess put the rows on
+        // top of each other in the same way the wrapped row did.
+        let root = page_boxes(
+            &format!(
+                "<body><div id=bar>\
+                   <div class=r>one</div>\
+                   <div class=r>{WRAPPING_TEXT}</div>\
+                   <div class=r>three</div>\
+                 </div></body>"
+            ),
+            "body { margin: 0 } \
+             #bar { display: flex; flex-direction: column; width: 120px }",
+            400.0,
+            600.0,
+        );
+        let bar = first_box(&root, &|n| matches!(n.display, DisplayType::Flex))
+            .expect("the flex container");
+
+        assert!(
+            bar.children[1].rect.height > bar.children[0].rect.height * 2.0,
+            "the fixture is wrong: the wrapping row has to be much taller"
+        );
+
+        let mut expected = 0.0f32;
+        for (index, row) in bar.children.iter().enumerate() {
+            assert!(
+                (row.rect.y - expected).abs() < 1.0,
+                "row {index} sits at y{} rather than y{expected}",
+                row.rect.y
+            );
+            expected += row.rect.height;
+        }
+        assert!(
+            (bar.rect.height - expected).abs() < 1.0,
+            "the column is {}px tall for {expected}px of rows",
+            bar.rect.height
+        );
+    }
+
+    #[test]
+    fn percentage_padding_is_a_share_of_the_width_on_every_side() {
+        // The aspect-ratio box: an empty div that reserves height in
+        // proportion to its own width, so a page can hold a place for a picture
+        // whose size it does not know yet. Amazon's search results put every
+        // product image in one — `padding-top: 125%` — and with the percentage
+        // dropped the box was flat, the image inside it had nowhere to go, and
+        // the covers were drawn over the navigation bar.
+        let root = page_boxes(
+            "<body><div id=frame></div></body>",
+            "body { margin: 0 } #frame { width: 200px; padding-top: 125%; padding-left: 10% }",
+            800.0,
+            600.0,
+        );
+        let frame = first_box(&root, &|n| n.padding_percent[0].is_some()).expect("the #frame box");
+
+        // Both are a share of the containing block's width, which is the body's
+        // 800px — not of the box's own 200px, and not of any height.
+        assert!(
+            (frame.padding[0] - 1000.0).abs() < 1.0,
+            "top padding is {}px, not 125% of the 800px containing block",
+            frame.padding[0]
+        );
+        assert!(
+            (frame.padding[3] - 80.0).abs() < 1.0,
+            "left padding is {}px, not 10% of 800px",
+            frame.padding[3]
+        );
+        assert!(
+            frame.rect.height >= 1000.0,
+            "the box is {}px tall; the padding has to hold the space open",
+            frame.rect.height
+        );
+    }
+
+    #[test]
+    fn a_fixed_box_off_the_edge_adds_nothing_to_scroll_over() {
+        // A fixed box does not move when the page scrolls, so scrolling can
+        // never bring more of it into view. Amazon parks its cart flyout just
+        // past the right edge; counting it gave the page a scrollbar that
+        // reached nothing.
+        let root = page_boxes(
+            "<body><div id=flyout></div><p>text</p></body>",
+            "body { margin: 0 } \
+             #flyout { position: fixed; left: 800px; top: 0; width: 220px; height: 400px }",
+            800.0,
+            600.0,
+        );
+        let (width, _) = content_extent(&root);
+        assert!(
+            width <= 800.0,
+            "the page claims {width}px of width for a box that cannot be scrolled to"
+        );
     }
 
     #[test]
