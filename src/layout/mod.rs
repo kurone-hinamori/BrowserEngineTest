@@ -1285,7 +1285,21 @@ fn build_layout_children<N, F>(
                         if let Some(anon) = anon_block.take() {
                             parent.add_child(anon);
                         }
-                        parent.add_child(layout_node);
+                        // A block-level box inside an inline one breaks it in
+                        // two. The parent already knows how to lay out a mix of
+                        // inline runs and block boxes, so hoisting the blocks up
+                        // to this level is all that is needed.
+                        //
+                        // `inline-block` and `inline-table` are left whole:
+                        // they are block containers, and a block child is
+                        // something they can already lay out.
+                        if layout_node.display == DisplayType::Inline {
+                            for piece in split_inline_around_blocks(layout_node) {
+                                parent.add_child(piece);
+                            }
+                        } else {
+                            parent.add_child(layout_node);
+                        }
                     }
                 }
             }
@@ -5568,6 +5582,67 @@ fn anonymous_block(parent: &LayoutNode) -> LayoutNode {
     node.direction = parent.direction;
     node.cursor = parent.cursor;
     node
+}
+
+/// Break an inline box around any block-level boxes inside it.
+///
+/// CSS 2.1 §9.2.1.1: a block-level box inside an inline box splits it. The
+/// pieces of inline content on either side stay inline, and the block box
+/// becomes block-level in the flow — a *sibling* of those pieces, not a child
+/// of the inline box.
+///
+/// Without this the block child kept its place inside an inline box that has
+/// no block layout to give it, so it was never sized or positioned and
+/// contributed nothing to any height. It is a small-looking rule that decides
+/// whether whole pages appear: accounts.google.com wraps its sign-in form in
+/// `<span><section>…`, and the email field came out `x0 y0 160x0` behind the
+/// header. Custom elements make it common — `<c-wiz>` is an unknown tag, so it
+/// is `display: inline` by default, and Google builds page skeletons out of
+/// them.
+///
+/// Returns the boxes to put where the inline box would have gone, in document
+/// order. An inline box with nothing block-level in it comes back as itself.
+fn split_inline_around_blocks(mut inline_box: LayoutNode) -> Vec<LayoutNode> {
+    if !inline_box.children.iter().any(is_block_child) {
+        return vec![inline_box];
+    }
+
+    // Taking the children first leaves a shallow box to copy per piece, rather
+    // than cloning the whole subtree once for every run.
+    let children = std::mem::take(&mut inline_box.children);
+    let template = inline_box;
+
+    let mut out: Vec<LayoutNode> = Vec::new();
+    let mut run: Vec<LayoutNode> = Vec::new();
+    let mut flush = |run: &mut Vec<LayoutNode>, out: &mut Vec<LayoutNode>| {
+        if run.is_empty() {
+            return;
+        }
+        // An empty piece is worth nothing: the spec makes anonymous inline
+        // boxes on either side whether or not there is content in them, and a
+        // box with no content in it has no effect on anything.
+        if run
+            .iter()
+            .all(|c| c.text.as_deref().is_some_and(is_collapsible_whitespace))
+        {
+            run.clear();
+            return;
+        }
+        let mut piece = template.clone();
+        piece.children = std::mem::take(run);
+        out.push(piece);
+    };
+
+    for child in children {
+        if is_block_child(&child) {
+            flush(&mut run, &mut out);
+            out.push(child);
+        } else {
+            run.push(child);
+        }
+    }
+    flush(&mut run, &mut out);
+    out
 }
 
 fn inherited_text_style(parent: &LayoutNode) -> ComputedValues {
@@ -12032,6 +12107,94 @@ mod tests {
         );
         let s = first_box(&root, &|n| n.position == PositionType::Fixed).expect("the #s box");
         assert_eq!(s.display, DisplayType::Block);
+    }
+
+    // ------ a block inside an inline box ------
+
+    #[test]
+    fn a_block_inside_an_inline_box_is_laid_out() {
+        // CSS 2.1 §9.2.1.1. Left inside the inline box the block was never
+        // sized or positioned, and contributed nothing to any height — which
+        // is how accounts.google.com's sign-in form came out invisible.
+        let root = laid_out(
+            "<body><div id=wrap><span><div class=b>TEXT</div></span></div></body>",
+            "body { margin: 0 } .b { height: 40px }",
+            800.0,
+        );
+        let block = first_box(&root, &|n| n.explicit_height == Some(40.0)).expect("the block");
+        assert_eq!(block.rect.height, 40.0);
+        assert_eq!(block.rect.width, 800.0, "it fills the block it is now in");
+        let wrap = first_box(&root, &|n| n.rect.height == 40.0 && n.rect.width == 800.0)
+            .expect("the wrapper");
+        assert_eq!(wrap.rect.height, 40.0, "and it holds the wrapper open");
+    }
+
+    #[test]
+    fn an_inline_box_is_broken_around_the_block_inside_it() {
+        // The pieces on either side stay inline and keep their order; the
+        // block becomes their sibling rather than their parent's grandchild.
+        let root = laid_out(
+            "<body><div id=wrap><span>before<div class=b>MID</div>after</span></div></body>",
+            "body { margin: 0 } .b { height: 40px }",
+            800.0,
+        );
+        let wrap = first_box(&root, &|n| {
+            n.children.len() == 3 && n.children.iter().any(is_block_child)
+        })
+        .expect("the wrapper, holding three boxes");
+        assert_eq!(wrap.children[0].display, DisplayType::Inline);
+        assert!(is_block_child(&wrap.children[1]), "the block sits between");
+        assert_eq!(wrap.children[2].display, DisplayType::Inline);
+        assert!(
+            wrap.rect.height > 40.0,
+            "the wrapper is as tall as a line, the block, and another line"
+        );
+    }
+
+    #[test]
+    fn an_unknown_element_holding_a_block_is_broken_the_same_way() {
+        // A custom element is `display: inline` because nothing said otherwise
+        // — which is right, and is also why Google's page skeletons, built out
+        // of `<c-wiz>`, disappeared wholesale.
+        let root = laid_out(
+            "<body><div id=wrap><c-wiz><div class=b>TEXT</div></c-wiz></div></body>",
+            "body { margin: 0 } .b { height: 40px }",
+            800.0,
+        );
+        let block = first_box(&root, &|n| n.explicit_height == Some(40.0)).expect("the block");
+        assert_eq!((block.rect.width, block.rect.height), (800.0, 40.0));
+    }
+
+    #[test]
+    fn a_field_wrapped_in_an_inline_box_still_gets_a_place() {
+        // The shape accounts.google.com uses: span > section > div > input.
+        // The input kept its own size all along; what it had no place to be.
+        let root = laid_out(
+            "<body><div id=wrap><span><section><div><input type=text></div></section></span></div></body>",
+            "body { margin: 0 } input { width: 300px; height: 40px } section { display: block }",
+            800.0,
+        );
+        let field = first_box(&root, &|n| n.rect.width == 300.0).expect("the field");
+        assert_eq!(field.rect.height, 40.0);
+        let section = first_box(&root, &|n| {
+            n.display == DisplayType::Block && n.rect.height == 40.0 && n.rect.width == 800.0
+        });
+        assert!(section.is_some(), "its ancestors are as tall as it is");
+    }
+
+    #[test]
+    fn an_inline_block_holding_a_block_is_left_whole() {
+        // `inline-block` is a block container. A block child is something it
+        // can already lay out, so there is nothing to break.
+        let root = laid_out(
+            "<body><div id=wrap><span class=ib><div class=b>TEXT</div></span></div></body>",
+            "body { margin: 0 } .ib { display: inline-block } .b { height: 40px }",
+            800.0,
+        );
+        let ib =
+            first_box(&root, &|n| n.display == DisplayType::InlineBlock).expect("the inline-block");
+        assert_eq!(ib.children.len(), 1, "it keeps its child");
+        assert!(is_block_child(&ib.children[0]));
     }
 
     // ------ inline SVG ------
