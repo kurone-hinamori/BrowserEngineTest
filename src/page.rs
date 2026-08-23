@@ -56,6 +56,15 @@ pub struct Page {
     pub csp: crate::network::security::Csp,
     /// Merged (UA + author) stylesheet for style recomputation (e.g., :hover).
     pub stylesheet: crate::css::parser::Stylesheet,
+    /// The author's stylesheets, kept apart so one of them can change its mind.
+    ///
+    /// A `<link>` may be loaded under one `media` and switched to another by
+    /// script — Google fetches the account bar's styles as `media="print"` so
+    /// they do not hold up the first paint, then sets `media = 'all'`. Only a
+    /// page that still has the sheets can answer that; the merged text cannot
+    /// be unpicked. Empty when a page was handed CSS directly, which is what
+    /// the tests do, and then the sheet never changes.
+    style_sources: Vec<crate::network::StyleSheetSource>,
     /// The page's JavaScript context, kept alive past the initial script run so
     /// registered event listeners can still be called.
     js_context: boa_engine::Context,
@@ -400,6 +409,7 @@ impl Page {
             lazy_scan_y: f32::NEG_INFINITY,
             csp: csp.clone(),
             stylesheet,
+            style_sources: Vec::new(),
             js_context,
             animator,
             last_hover: Vec::new(),
@@ -422,12 +432,47 @@ impl Page {
     /// is built. Called once at the end of the pipeline.
     pub fn fire_load_events(&mut self) -> DispatchOutcome {
         let mut total = DispatchOutcome::default();
+
+        // A stylesheet's own `load` comes first: the page's CSS is already in
+        // hand by the time the document is built, so anything waiting on a
+        // sheet has been waiting since before the window loaded. Google hangs
+        // the account bar off exactly this — the sheet is fetched as
+        // `media="print"` and its `onload` switches it to `all`.
+        for node_id in self.stylesheet_link_ids() {
+            let outcome = self.dispatch_event_along(&[node_id], "load");
+            total.fired += outcome.fired;
+            total.default_prevented |= outcome.default_prevented;
+        }
+
         for event in ["domcontentloaded", "load"] {
             let outcome = self.dispatch_event_along(&[crate::js::dom::WINDOW_TARGET], event);
             total.fired += outcome.fired;
             total.default_prevented |= outcome.default_prevented;
         }
         total
+    }
+
+    /// Every `<link rel="stylesheet">` with an `href`, by DOM node id.
+    ///
+    /// These are the sheets the loader went out for. Whether each one arrived
+    /// is not recorded per element, so `load` is fired for all of them: a page
+    /// told that a sheet it asked for never resolved either way would wait
+    /// forever, which is the worse failure.
+    fn stylesheet_link_ids(&self) -> Vec<u32> {
+        self.arena
+            .nodes
+            .borrow()
+            .iter()
+            .enumerate()
+            .filter(|(_, node)| {
+                node.tag_name().map(|t| t.to_string()).as_deref() == Some("link")
+                    && node
+                        .get_attr("rel")
+                        .is_some_and(|rel| rel.eq_ignore_ascii_case("stylesheet"))
+                    && node.get_attr("href").is_some()
+            })
+            .map(|(id, _)| id as u32)
+            .collect()
     }
 
     /// Fire an event at `node_id` and at each of its ancestors, as bubbling does.
@@ -480,10 +525,91 @@ impl Page {
         self.recompute_with_hover(&[]);
     }
 
+    /// Hand the page the stylesheets it was built from, kept apart.
+    ///
+    /// The merged text is what [`Page::new`] parses; this is the same CSS with
+    /// the seams still in it, so a `<link>` that changes its `media` later can
+    /// have its sheet re-scoped and the cascade run again. Called by whoever
+    /// fetched them — a page cannot fetch anything itself.
+    pub fn set_style_sources(&mut self, sources: Vec<crate::network::StyleSheetSource>) {
+        self.style_sources = sources;
+        // The document's own scripts have already run — `Page::new` fires the
+        // load events at the end of the pipeline — so a sheet may have been
+        // switched on before this page was ever told the sheets apart. Check
+        // once here, and lay the page out again if the answer changed.
+        if self.refresh_stylesheet_for_media() {
+            self.recompute_with_hover(&[]);
+        }
+    }
+
+    /// Rebuild the stylesheet if any `<link>` now applies under a different
+    /// `media` than the sheet was scoped under, and say whether it did.
+    ///
+    /// Sheets are matched to elements by href rather than by node id: the
+    /// sources were gathered from a separate parse of the document, so the ids
+    /// on either side are not the same ones.
+    fn refresh_stylesheet_for_media(&mut self) -> bool {
+        if self.style_sources.is_empty() {
+            return false;
+        }
+        let base = self.base_url();
+        // What each linked sheet's `media` says right now, by resolved href.
+        let mut current: FxHashMap<String, Option<String>> = FxHashMap::default();
+        for node in self.arena.nodes.borrow().iter() {
+            let is_sheet = node
+                .get_attr("rel")
+                .is_some_and(|rel| rel.eq_ignore_ascii_case("stylesheet"));
+            if !is_sheet {
+                continue;
+            }
+            let Some(href) = node.get_attr("href") else {
+                continue;
+            };
+            let resolved = if base.is_empty() {
+                href.to_string()
+            } else {
+                crate::network::resolve_url(&base, &href)
+            };
+            current.insert(resolved, node.get_attr("media").map(|m| m.to_string()));
+        }
+
+        let mut changed = false;
+        for source in &mut self.style_sources {
+            let Some(href) = source.href.as_deref() else {
+                continue;
+            };
+            let Some(now) = current.get(href) else {
+                continue;
+            };
+            if *now != source.media {
+                log::info!(
+                    "stylesheet {href} switched from media={:?} to {now:?}",
+                    source.media
+                );
+                source.media = now.clone();
+                changed = true;
+            }
+        }
+        if !changed {
+            return false;
+        }
+
+        let author = crate::css::parser::parse_stylesheet(&crate::network::merge_style_sources(
+            &self.style_sources,
+        ));
+        self.stylesheet =
+            css::merge_stylesheets_with_author(&css::user_agent_stylesheet(), &author);
+        true
+    }
+
     /// Recompute styles and rebuild the layout tree with the given set of
     /// hovered DOM node IDs. If `hovered_ids` is empty, computes static styles
     /// (equivalent to initial load).
     pub fn recompute_with_hover(&mut self, hovered_ids: &[u32]) {
+        // A sheet's `media` may have been rewritten by script since the last
+        // pass, which changes which rules there are before it changes which
+        // ones match.
+        self.refresh_stylesheet_for_media();
         // Recompute styles with hover awareness
         self.styles = css::compute_styles_for_tree_with_state(
             &self.arena,
@@ -3350,5 +3476,110 @@ mod tests {
             },
         );
         assert_eq!(page.image_cache.len(), 1);
+    }
+
+    // ------ a stylesheet switched on after it loaded ------
+
+    /// The shape google.com uses: the account bar's styles are fetched under
+    /// `media="print"` so they do not hold up the first paint, and the sheet's
+    /// own `onload` switches it to `all`.
+    fn deferred_sheet_page() -> Page {
+        let html = r#"<html><head>
+            <link id="ogb_ss" rel="stylesheet" href="/og.css" media="print">
+            </head><body><div class="bar">ACCOUNT</div>
+            <script>
+              const linkEl = document.getElementById('ogb_ss');
+              linkEl.onload = () => { linkEl.media = 'all' };
+              linkEl.removeAttribute('id');
+            </script></body></html>"#;
+        let sources = vec![crate::network::StyleSheetSource {
+            href: Some("https://example.com/og.css".into()),
+            media: Some("print".into()),
+            text: ".bar { display: block; height: 40px }".into(),
+        }];
+        let css = crate::network::merge_style_sources(&sources);
+        let mut page = Page::new(html, &css, 800.0, 600.0);
+        page.page_url = "https://example.com/".into();
+        page.set_style_sources(sources);
+        page
+    }
+
+    fn bar_height(page: &Page) -> Option<f32> {
+        fn walk(node: &crate::layout::LayoutNode, out: &mut Option<f32>) {
+            if node.explicit_height == Some(40.0) {
+                *out = Some(node.rect.height);
+            }
+            for child in node.children.iter().chain(node.absolute_children.iter()) {
+                walk(child, out);
+            }
+        }
+        let mut out = None;
+        walk(&page.layout_root, &mut out);
+        out
+    }
+
+    #[test]
+    fn a_print_sheet_switched_to_all_by_script_takes_effect() {
+        let page = deferred_sheet_page();
+        assert_eq!(
+            page.arena
+                .nodes
+                .borrow()
+                .iter()
+                .find(|n| n.tag_name().map(|t| t.to_string()).as_deref() == Some("link"))
+                .and_then(|n| n.get_attr("media")),
+            Some("all"),
+            "the sheet's onload ran and set media"
+        );
+        assert_eq!(
+            bar_height(&page),
+            Some(40.0),
+            "and the rules inside it now reach the page"
+        );
+    }
+
+    #[test]
+    fn a_sheet_left_on_print_stays_off_the_screen() {
+        // The same page without the script that switches it on.
+        let html = r#"<html><head>
+            <link rel="stylesheet" href="/og.css" media="print">
+            </head><body><div class="bar">ACCOUNT</div></body></html>"#;
+        let sources = vec![crate::network::StyleSheetSource {
+            href: Some("https://example.com/og.css".into()),
+            media: Some("print".into()),
+            text: ".bar { display: block; height: 40px }".into(),
+        }];
+        let css = crate::network::merge_style_sources(&sources);
+        let mut page = Page::new(html, &css, 800.0, 600.0);
+        page.page_url = "https://example.com/".into();
+        page.set_style_sources(sources);
+        assert_eq!(
+            bar_height(&page),
+            None,
+            "print styles do not reach the screen"
+        );
+    }
+
+    #[test]
+    fn an_element_reflects_its_media_attribute_both_ways() {
+        let mut page = Page::new(
+            r#"<html><body><link id="s" rel="stylesheet" href="/a.css" media="print"></body></html>"#,
+            "",
+            800.0,
+            600.0,
+        );
+        page.eval_script(
+            "globalThis.__read = document.getElementById('s').media;             document.getElementById('s').media = 'screen';",
+        );
+        assert_eq!(
+            page.arena
+                .nodes
+                .borrow()
+                .iter()
+                .find(|n| n.get_attr("href").is_some())
+                .and_then(|n| n.get_attr("media")),
+            Some("screen"),
+            "the setter writes the content attribute"
+        );
     }
 }

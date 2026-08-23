@@ -843,9 +843,15 @@ fn build_layout_children<N, F>(
             // content that *is* hidden visually, by CSS this engine reads
             // only partly (`clip`, a 1px box, an off-screen position).
             // Approximating them by name is a stopgap until it does.
+            //
+            // Only names that are *conventions* belong here. `gb_a` was on
+            // this list and matched exactly one element on google.com: the
+            // sign-in button, which is the most prominent thing in the account
+            // bar. A minified class name carries no meaning to borrow — it is
+            // whatever the last build assigned — so matching one by substring
+            // hides whatever happens to be called that today.
             let class_str = node.get_attr("class").unwrap_or_default().to_lowercase();
-            let is_skip_or_hidden = class_str.contains("gb_a")
-                || class_str.contains("vntupb")
+            let is_skip_or_hidden = class_str.contains("vntupb")
                 || class_str.contains("w4kjb")
                 || class_str.contains("sr-only")
                 || class_str.contains("visually-hidden")

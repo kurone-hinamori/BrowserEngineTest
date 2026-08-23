@@ -913,6 +913,74 @@ pub async fn fetch_external_css(
     html_content: &str,
     csp: &security::Csp,
 ) -> Result<String, NetworkError> {
+    Ok(merge_style_sources(
+        &fetch_style_sources(base_url, html_content, csp).await?,
+    ))
+}
+
+/// One stylesheet a document brought in, kept apart from the others.
+///
+/// The merged text is what the cascade reads, but a page can change its mind
+/// about a sheet after it has loaded: Google fetches the account bar's styles
+/// as `media="print"` so they do not hold up the first paint, then script sets
+/// `media = 'all'` to switch them on. Answering that means being able to build
+/// the merged text again with one sheet's condition changed — which means
+/// keeping the sheets, not only their concatenation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StyleSheetSource {
+    /// The resolved URL this sheet came from, or `None` for a `<style>` block.
+    pub href: Option<String>,
+    /// The `media` it applies under. `None` and `all` both mean always.
+    pub media: Option<String>,
+    /// The CSS itself, with any `@import` already resolved into it.
+    pub text: String,
+}
+
+impl StyleSheetSource {
+    /// The sheet's text under its media condition.
+    ///
+    /// A `media` attribute governs the whole sheet exactly as an `@media`
+    /// block governs the rules inside it, so wrapping it lets the one
+    /// evaluator answer for both.
+    pub fn scoped_text(&self) -> String {
+        match self.media.as_deref().map(str::trim) {
+            Some(m) if !m.is_empty() && !m.eq_ignore_ascii_case("all") => {
+                format!(
+                    "@media {m} {{
+{}
+}}",
+                    self.text
+                )
+            }
+            _ => self.text.clone(),
+        }
+    }
+}
+
+/// Concatenate sheets in document order, each under its own media condition.
+///
+/// Document order is the point: the cascade breaks a specificity tie by taking
+/// the later rule.
+pub fn merge_style_sources(sources: &[StyleSheetSource]) -> String {
+    sources
+        .iter()
+        .map(StyleSheetSource::scoped_text)
+        .collect::<Vec<_>>()
+        .join(
+            "
+",
+        )
+}
+
+/// Fetch every stylesheet the document names, each kept separately.
+///
+/// See [`fetch_external_css`] for the merged form, which is all a page that
+/// never changes a sheet's `media` needs.
+pub async fn fetch_style_sources(
+    base_url: &str,
+    html_content: &str,
+    csp: &security::Csp,
+) -> Result<Vec<StyleSheetSource>, NetworkError> {
     // An inline `<style>` block is inline content in the CSP sense, so a
     // policy without `'unsafe-inline'` drops it exactly as it drops an inline
     // script.
@@ -971,7 +1039,7 @@ pub async fn fetch_external_css(
     }
 
     if resolved_urls.is_empty() && !inline_allowed {
-        return Ok(String::new());
+        return Ok(Vec::new());
     }
 
     // Fetch all external stylesheets concurrently using join_all
@@ -997,44 +1065,43 @@ pub async fn fetch_external_css(
 
     let results = futures::future::join_all(fetch_futures).await;
 
+    // One visited set across every sheet: two of them importing the same file
+    // should fetch it once, and a sheet importing itself must still stop.
+    let mut visited = std::collections::HashSet::new();
+    for url in &resolved_urls {
+        visited.insert(url.clone());
+    }
+
     // Put every sheet back in document order.
-    let mut merged: Vec<String> = Vec::new();
+    let mut out: Vec<StyleSheetSource> = Vec::new();
     for (source, slot) in sources.iter().zip(fetch_slot) {
         match source {
             CssSource::Inline(text) => {
                 if inline_allowed {
-                    merged.push(text.clone());
+                    out.push(StyleSheetSource {
+                        href: None,
+                        media: None,
+                        text: resolve_imports(text, base_url, &mut visited, 0).await,
+                    });
                 }
             }
             CssSource::Link { media, .. } => {
                 let Some(text) = slot.and_then(|i| results[i].clone()) else {
                     continue;
                 };
-                // A `media` attribute governs the whole sheet, exactly as an
-                // `@media` block governs the rules inside it. Wrapping it lets
-                // the one evaluator answer for both — and keeps a
-                // `media="print"` sheet off the screen.
-                merged.push(match media.as_deref().map(str::trim) {
-                    Some(m) if !m.is_empty() && !m.eq_ignore_ascii_case("all") => {
-                        format!("@media {m} {{\n{text}\n}}")
-                    }
-                    _ => text,
+                // An `@import` inside a media-scoped sheet is scoped with it,
+                // so it is resolved into the sheet rather than into the merged
+                // text, where it would have escaped the condition.
+                out.push(StyleSheetSource {
+                    href: slot.map(|i| resolved_urls[i].clone()),
+                    media: media.clone(),
+                    text: resolve_imports(&text, base_url, &mut visited, 0).await,
                 });
             }
         }
     }
 
-    let merged_css = merged.join("\n");
-
-    // Resolve @import rules in the merged CSS
-    let mut visited = std::collections::HashSet::new();
-    // Mark all already-fetched external URLs as visited so we don't re-fetch them
-    for url in &resolved_urls {
-        visited.insert(url.clone());
-    }
-    let final_css = resolve_imports(&merged_css, base_url, &mut visited, 0).await;
-
-    Ok(final_css)
+    Ok(out)
 }
 
 #[cfg(test)]

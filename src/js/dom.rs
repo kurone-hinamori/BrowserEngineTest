@@ -468,6 +468,69 @@ fn create_element_object(context: &mut Context, node_id: u32) -> JsResult<boa_en
     })
     .to_js_function(&realm);
 
+    // `media` reflects the content attribute both ways, as the IDL attribute
+    // does. Google's account bar rests on exactly that: the sheet is fetched
+    // under `media="print"` so it does not hold up the first paint, and script
+    // sets `media = 'all'` once it has arrived.
+    let get_media_fn = NativeFunction::from_fn_ptr(|this, _args, ctx| {
+        let Some(target_id) = get_node_id_from_this(this, ctx) else {
+            return Ok(JsValue::undefined());
+        };
+        let value = with_active_arena(|arena| arena.get_attribute(target_id, "media"))
+            .flatten()
+            .unwrap_or_default();
+        Ok(JsValue::new(js_string!(value)))
+    })
+    .to_js_function(&realm);
+
+    let set_media_fn = NativeFunction::from_fn_ptr(|this, args, ctx| {
+        if let Some(target_id) = get_node_id_from_this(this, ctx) {
+            let value = args
+                .first()
+                .map(js_value_to_clean_string)
+                .unwrap_or_default();
+            ACTIVE_ARENA.with(|a| {
+                if let Some(arena) = a.borrow().as_ref() {
+                    arena.set_attribute(target_id, "media", &value);
+                }
+            });
+        }
+        Ok(JsValue::undefined())
+    })
+    .to_js_function(&realm);
+
+    // `onload` is the one-per-node form of a listener. It is stored in the
+    // same list `addEventListener` fills, so the dispatcher does not need to
+    // know which way a handler was registered.
+    let get_onload_fn = NativeFunction::from_fn_ptr(|this, _args, ctx| {
+        let Some(target_id) = get_node_id_from_this(this, ctx) else {
+            return Ok(JsValue::null());
+        };
+        call_global(
+            ctx,
+            "__getHandler",
+            &[JsValue::from(target_id), JsValue::from(js_string!("load"))],
+        )
+    })
+    .to_js_function(&realm);
+
+    let set_onload_fn = NativeFunction::from_fn_ptr(|this, args, ctx| {
+        let Some(target_id) = get_node_id_from_this(this, ctx) else {
+            return Ok(JsValue::undefined());
+        };
+        call_global(
+            ctx,
+            "__setHandler",
+            &[
+                JsValue::from(target_id),
+                JsValue::from(js_string!("load")),
+                args.first().cloned().unwrap_or(JsValue::null()),
+            ],
+        )?;
+        Ok(JsValue::undefined())
+    })
+    .to_js_function(&realm);
+
     let elem = ObjectInitializer::new(context)
         .property(
             js_string!("__node_id"),
@@ -510,6 +573,18 @@ fn create_element_object(context: &mut Context, node_id: u32) -> JsResult<boa_en
             Some(set_inner_fn),
             boa_engine::property::Attribute::all(),
         )
+        .accessor(
+            js_string!("media"),
+            Some(get_media_fn),
+            Some(set_media_fn),
+            boa_engine::property::Attribute::all(),
+        )
+        .accessor(
+            js_string!("onload"),
+            Some(get_onload_fn),
+            Some(set_onload_fn),
+            boa_engine::property::Attribute::all(),
+        )
         .function(
             NativeFunction::from_fn_ptr(|this, args, ctx| {
                 if let Some(key) = args.get(0) {
@@ -548,6 +623,23 @@ fn create_element_object(context: &mut Context, node_id: u32) -> JsResult<boa_en
             }),
             js_string!("setAttribute"),
             2,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(|this, args, ctx| {
+                if let Some(key) = args.first() {
+                    let k = js_value_to_clean_string(key);
+                    if let Some(target_id) = get_node_id_from_this(this, ctx) {
+                        ACTIVE_ARENA.with(|a| {
+                            if let Some(arena) = a.borrow().as_ref() {
+                                arena.remove_attribute(target_id, &k);
+                            }
+                        });
+                    }
+                }
+                Ok(JsValue::undefined())
+            }),
+            js_string!("removeAttribute"),
+            1,
         )
         .function(
             NativeFunction::from_fn_ptr(|this, args, ctx| {
@@ -665,6 +757,36 @@ globalThis.__removeListener = function (nodeId, type, cb) {
     globalThis.__listeners = globalThis.__listeners.filter(function (l) {
         return !(l[0] === nodeId && l[1] === t && l[2] === cb);
     });
+};
+
+// The `onload = ...` form of registering a handler. It differs from
+// `addEventListener` in that a node has only one of them per event: assigning
+// again replaces what was there, and assigning null clears it. They are kept
+// in the same list so one dispatcher serves both.
+globalThis.__handlers = [];
+
+globalThis.__setHandler = function (nodeId, type, cb) {
+    var t = String(type).toLowerCase();
+    var previous = globalThis.__handlers.filter(function (h) {
+        return h[0] === nodeId && h[1] === t;
+    })[0];
+    if (previous) {
+        globalThis.__removeListener(nodeId, t, previous[2]);
+    }
+    globalThis.__handlers = globalThis.__handlers.filter(function (h) {
+        return !(h[0] === nodeId && h[1] === t);
+    });
+    if (typeof cb !== 'function') return;
+    globalThis.__handlers.push([nodeId, t, cb]);
+    globalThis.__addListener(nodeId, t, cb);
+};
+
+globalThis.__getHandler = function (nodeId, type) {
+    var t = String(type).toLowerCase();
+    var found = globalThis.__handlers.filter(function (h) {
+        return h[0] === nodeId && h[1] === t;
+    })[0];
+    return found ? found[2] : null;
 };
 
 /// Fire `type` at one node. Returns how many listeners ran.

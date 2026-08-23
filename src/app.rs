@@ -2099,13 +2099,21 @@ impl MistilteinnApp {
             log::info!("{final_url} declares a Content-Security-Policy");
         }
 
-        // Fetch all CSS (inline + external stylesheets) concurrently
-        let css = crate::network::fetch_external_css(&final_url, &html, &csp)
+        // Fetch all CSS (inline + external stylesheets) concurrently. The
+        // sheets are kept apart as well as merged: a `<link>` whose `media`
+        // script rewrites later can only be re-scoped if the page still knows
+        // which rules came from it.
+        let sources = crate::network::fetch_style_sources(&final_url, &html, &csp)
             .await
             .unwrap_or_else(|e| {
                 log::warn!("Failed to fetch external CSS: {:?}", e);
-                crate::network::extract_css(&html)
+                Vec::new()
             });
+        let css = if sources.is_empty() {
+            crate::network::extract_css(&html)
+        } else {
+            crate::network::merge_style_sources(&sources)
+        };
 
         // Fallback default CSS if nothing extracted
         let final_css = if css.is_empty() {
@@ -2114,7 +2122,7 @@ impl MistilteinnApp {
             css
         };
 
-        self.load_page_with_csp(&html, &final_css, Some(&final_url), &csp)
+        self.load_page_with_csp_and_sources(&html, &final_css, Some(&final_url), &csp, sources)
             .await;
         self.mark_page_internal(false);
         self.tab_manager.set_active_tab_loading(false);
@@ -2473,12 +2481,33 @@ impl MistilteinnApp {
         base_url: Option<&str>,
         csp: &crate::network::security::Csp,
     ) {
+        self.load_page_with_csp_and_sources(html_source, css_source, base_url, csp, Vec::new())
+            .await
+    }
+
+    /// [`Self::load_page_with_csp`], told which sheet each rule came from.
+    ///
+    /// Only the network path has that; an internal page is one string of CSS
+    /// that nothing will ever switch on or off.
+    pub async fn load_page_with_csp_and_sources(
+        &mut self,
+        html_source: &str,
+        css_source: &str,
+        base_url: Option<&str>,
+        csp: &crate::network::security::Csp,
+        style_sources: Vec<crate::network::StyleSheetSource>,
+    ) {
         let w = self.content_width(self.window_width());
         let h = self.window_height() as f32 - ADDRESS_BAR_HEIGHT as f32;
 
         let mut new_page = crate::page::Page::new_with_csp(html_source, css_source, w, h, csp);
         if let Some(url) = &base_url {
             new_page.page_url = url.to_string();
+        }
+        // After the URL, because a sheet is matched to its `<link>` by href and
+        // a relative one cannot be resolved without knowing where we are.
+        if !style_sources.is_empty() {
+            new_page.set_style_sources(style_sources);
         }
         // Zoom belongs to the tab, so a page loaded into a zoomed tab arrives
         // zoomed rather than snapping back to 100%.
