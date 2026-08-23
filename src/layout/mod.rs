@@ -633,6 +633,71 @@ impl FloatContext {
     }
 }
 
+/// Copy the style properties every box carries, whatever its `display`.
+///
+/// `build_layout_children` builds block-level and inline-level boxes down two
+/// separate arms, and each arm used to copy the properties it needed by hand.
+/// The lists drifted: the inline arm never copied `flex-grow`, so
+/// `display: inline-block; flex-grow: 1` — google.com's `.AorTac`, which holds
+/// the whole account bar — arrived at the flex layout asking to grow by zero.
+/// Blockifying it as a flex item came later and only fixed `display`; the
+/// number was already gone.
+///
+/// The flex *item* properties belong here rather than with the container ones,
+/// because whether a box is an item is its parent's business, not something
+/// its own `display` decides.
+fn apply_common_style(node: &mut LayoutNode, style: &crate::css::ComputedValues) {
+    node.padding = style.padding;
+    node.margin = style.margin;
+    node.background_color = style.background_color;
+    node.background_image = style.background_image.clone();
+    node.mask_image = style.mask_image.clone();
+    node.mask_size = style.mask_size;
+    node.mask_position = style.mask_position;
+    node.mask_repeat = style.mask_repeat;
+    node.background_size = style.background_size;
+    node.background_position = style.background_position;
+    node.background_repeat = style.background_repeat;
+    node.color = style.color;
+    node.font_size = style.font_size;
+    node.font_family = style.font_family.clone();
+    node.align_self = Some(style.align_self);
+    node.margin_auto = style.margin_auto;
+
+    // Copy overflow and positioning properties
+    node.overflow = style.overflow_x;
+    node.position = style.position;
+    node.offsets = [
+        style.offset_top,
+        style.offset_right,
+        style.offset_bottom,
+        style.offset_left,
+    ];
+    node.offset_percents = style.offset_percent;
+    node.float = style.float;
+    node.clear = style.clear;
+    node.border = style.used_border_width();
+    node.border_color = resolved_border_colors(style);
+    node.border_style = style.border_style;
+    node.border_radius = style.border_radius;
+    node.text_style = style.text_style;
+    node.visibility = style.visibility;
+    node.cursor = style.cursor;
+    node.z_index = style.z_index;
+    node.transform = style.transform.clone();
+    node.transform_origin = style.transform_origin;
+    node.text_align = style.text_align;
+    node.direction = style.direction;
+
+    // What a box asks of the line it sits in, which is a question any box can
+    // be asked — an inline-level box becomes a flex item the moment its parent
+    // is a flex container.
+    node.flex_grow = style.flex_grow;
+    node.flex_shrink = style.flex_shrink;
+    node.flex_basis = style.flex_basis;
+    node.order = style.order;
+}
+
 /// Build a layout tree from DOM nodes and computed styles.
 ///
 /// Takes a root node ID, a map of node_id -> ComputedValues,
@@ -822,21 +887,10 @@ fn build_layout_children<N, F>(
                     let display = child_styles.display;
                     let mut layout_node =
                         LayoutNode::new_with_display(Rect::new(0.0, 0.0, 0.0, 0.0), display);
-                    layout_node.padding = child_styles.padding;
-                    layout_node.margin = child_styles.margin;
-                    layout_node.background_color = child_styles.background_color;
-                    layout_node.background_image = child_styles.background_image.clone();
-                    layout_node.mask_image = child_styles.mask_image.clone();
-                    layout_node.mask_size = child_styles.mask_size;
-                    layout_node.mask_position = child_styles.mask_position;
-                    layout_node.mask_repeat = child_styles.mask_repeat;
-                    layout_node.background_size = child_styles.background_size;
-                    layout_node.background_position = child_styles.background_position;
-                    layout_node.background_repeat = child_styles.background_repeat;
-                    layout_node.color = child_styles.color;
-                    layout_node.font_size = child_styles.font_size;
-                    layout_node.font_family = child_styles.font_family.clone();
-                    // Copy flexbox properties
+                    apply_common_style(&mut layout_node, &child_styles);
+
+                    // What this box does to the children inside it, which only a
+                    // container is asked.
                     layout_node.flex_direction = child_styles.flex_direction;
                     layout_node.flex_wrap = child_styles.flex_wrap;
                     layout_node.justify_content = child_styles.justify_content;
@@ -844,9 +898,6 @@ fn build_layout_children<N, F>(
                     layout_node.align_content = child_styles.align_content;
                     layout_node.row_gap = child_styles.row_gap;
                     layout_node.column_gap = child_styles.column_gap;
-                    layout_node.flex_grow = child_styles.flex_grow;
-                    layout_node.flex_shrink = child_styles.flex_shrink;
-                    layout_node.flex_basis = child_styles.flex_basis;
                     layout_node.box_sizing = child_styles.box_sizing;
                     layout_node.explicit_width = child_styles.explicit_width;
                     layout_node.explicit_height = child_styles.explicit_height;
@@ -870,34 +921,6 @@ fn build_layout_children<N, F>(
                     layout_node.grid_area = child_styles.grid_area.clone();
                     layout_node.grid_column_gap = child_styles.grid_column_gap;
                     layout_node.grid_row_gap = child_styles.grid_row_gap;
-                    layout_node.order = child_styles.order;
-                    layout_node.align_self = Some(child_styles.align_self);
-                    layout_node.margin_auto = child_styles.margin_auto;
-
-                    // Copy overflow and positioning properties
-                    layout_node.overflow = child_styles.overflow_x;
-                    layout_node.position = child_styles.position;
-                    layout_node.offsets = [
-                        child_styles.offset_top,
-                        child_styles.offset_right,
-                        child_styles.offset_bottom,
-                        child_styles.offset_left,
-                    ];
-                    layout_node.offset_percents = child_styles.offset_percent;
-                    layout_node.float = child_styles.float;
-                    layout_node.clear = child_styles.clear;
-                    layout_node.border = child_styles.used_border_width();
-                    layout_node.border_color = resolved_border_colors(&child_styles);
-                    layout_node.border_style = child_styles.border_style;
-                    layout_node.border_radius = child_styles.border_radius;
-                    layout_node.text_style = child_styles.text_style;
-                    layout_node.visibility = child_styles.visibility;
-                    layout_node.cursor = child_styles.cursor;
-                    layout_node.z_index = child_styles.z_index;
-                    layout_node.transform = child_styles.transform.clone();
-                    layout_node.transform_origin = child_styles.transform_origin;
-                    layout_node.text_align = child_styles.text_align;
-                    layout_node.direction = child_styles.direction;
 
                     // Extract image src and dimensions from <img> and <svg> tags
                     if node.tag_name() == "img" {
@@ -1059,47 +1082,7 @@ fn build_layout_children<N, F>(
                         Rect::new(0.0, 0.0, 0.0, 0.0),
                         child_styles.display,
                     );
-                    layout_node.padding = child_styles.padding;
-                    layout_node.margin = child_styles.margin;
-                    layout_node.background_color = child_styles.background_color;
-                    layout_node.background_image = child_styles.background_image.clone();
-                    layout_node.mask_image = child_styles.mask_image.clone();
-                    layout_node.mask_size = child_styles.mask_size;
-                    layout_node.mask_position = child_styles.mask_position;
-                    layout_node.mask_repeat = child_styles.mask_repeat;
-                    layout_node.background_size = child_styles.background_size;
-                    layout_node.background_position = child_styles.background_position;
-                    layout_node.background_repeat = child_styles.background_repeat;
-                    layout_node.color = child_styles.color;
-                    layout_node.font_size = child_styles.font_size;
-                    layout_node.font_family = child_styles.font_family.clone();
-                    layout_node.align_self = Some(child_styles.align_self);
-                    layout_node.margin_auto = child_styles.margin_auto;
-
-                    // Copy overflow and positioning properties
-                    layout_node.overflow = child_styles.overflow_x;
-                    layout_node.position = child_styles.position;
-                    layout_node.offsets = [
-                        child_styles.offset_top,
-                        child_styles.offset_right,
-                        child_styles.offset_bottom,
-                        child_styles.offset_left,
-                    ];
-                    layout_node.offset_percents = child_styles.offset_percent;
-                    layout_node.float = child_styles.float;
-                    layout_node.clear = child_styles.clear;
-                    layout_node.border = child_styles.used_border_width();
-                    layout_node.border_color = resolved_border_colors(&child_styles);
-                    layout_node.border_style = child_styles.border_style;
-                    layout_node.border_radius = child_styles.border_radius;
-                    layout_node.text_style = child_styles.text_style;
-                    layout_node.visibility = child_styles.visibility;
-                    layout_node.cursor = child_styles.cursor;
-                    layout_node.z_index = child_styles.z_index;
-                    layout_node.transform = child_styles.transform.clone();
-                    layout_node.transform_origin = child_styles.transform_origin;
-                    layout_node.text_align = child_styles.text_align;
-                    layout_node.direction = child_styles.direction;
+                    apply_common_style(&mut layout_node, &child_styles);
 
                     // A width on a plain inline box does nothing — the box is
                     // as wide as the words in it — but an inline-block is a box,
@@ -1314,6 +1297,17 @@ fn serialize_dom_node_to_xml<N: LayoutDomNode, F: Fn(u32) -> Option<N>>(
 ) -> String {
     let mut out = String::new();
     serialize_dom_node_to_xml_inner(node_id, get_node, &mut out);
+
+    // An inline `<svg>` in HTML is put in the SVG namespace by the parser and
+    // does not have to say so. Taken back out as standalone XML it does: the
+    // renderer reads it on its own and, without the declaration, finds a
+    // document with no root node and gives up. Google's logo carries an
+    // `xmlns` of its own and drew; the apps-grid icon beside the account bar
+    // does not, and was the one picture on the page that never appeared.
+    const SVG_NS: &str = " xmlns=\"http://www.w3.org/2000/svg\"";
+    if out.starts_with("<svg") && !out.contains("xmlns=") {
+        out.insert_str(4, SVG_NS);
+    }
     out
 }
 
@@ -4254,12 +4248,21 @@ fn position_inline_children_in_lines(
 /// normal flow, so a caller looking for an element by id would otherwise miss
 /// anything positioned.
 pub fn find_layout_rect_by_dom_id(node: &LayoutNode, dom_id: u32) -> Option<Rect> {
+    find_layout_box_by_dom_id(node, dom_id).map(|found| found.rect)
+}
+
+/// The box one DOM node was laid out into.
+///
+/// [`find_layout_rect_by_dom_id`] answers with the rectangle alone, which is
+/// all most callers want. Anything drawing a frame *around* the box needs its
+/// `border-radius` as well — a square ring around a capsule reads as a bug.
+pub fn find_layout_box_by_dom_id(node: &LayoutNode, dom_id: u32) -> Option<&LayoutNode> {
     if node.dom_node_id == Some(dom_id) {
-        return Some(node.rect);
+        return Some(node);
     }
     for child in node.children.iter().chain(node.absolute_children.iter()) {
-        if let Some(rect) = find_layout_rect_by_dom_id(child, dom_id) {
-            return Some(rect);
+        if let Some(found) = find_layout_box_by_dom_id(child, dom_id) {
+            return Some(found);
         }
     }
     None
@@ -12023,6 +12026,97 @@ mod tests {
         );
         let s = first_box(&root, &|n| n.position == PositionType::Fixed).expect("the #s box");
         assert_eq!(s.display, DisplayType::Block);
+    }
+
+    // ------ inline SVG ------
+
+    #[test]
+    fn an_inline_svg_is_serialised_with_its_namespace() {
+        // The HTML parser knows an inline `<svg>` is SVG without being told.
+        // The renderer, handed the same markup back as standalone XML, does
+        // not — and answers "no root node" rather than drawing anything.
+        let root = laid_out(
+            "<body><svg viewBox='0 0 24 24'><path d='M2,2 L20,2 L20,20 Z'/></svg></body>",
+            "",
+            800.0,
+        );
+        let svg = first_box(&root, &|n| n.image_src.is_some()).expect("the <svg> box");
+        let src = svg.image_src.as_deref().unwrap();
+        assert!(
+            src.contains("xmlns=\"http://www.w3.org/2000/svg\""),
+            "the namespace goes on: {src}"
+        );
+        assert!(
+            crate::render::render_svg_to_rgba(
+                src.trim_start_matches("data:image/svg+xml;utf8,"),
+                24.0,
+                24.0
+            )
+            .is_some(),
+            "and the renderer can now read it"
+        );
+    }
+
+    #[test]
+    fn an_svg_that_declares_its_own_namespace_is_left_alone() {
+        let root = laid_out(
+            "<body><svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'>             <path d='M2,2 L20,2 L20,20 Z'/></svg></body>",
+            "",
+            800.0,
+        );
+        let svg = first_box(&root, &|n| n.image_src.is_some()).expect("the <svg> box");
+        let src = svg.image_src.as_deref().unwrap();
+        assert_eq!(
+            src.matches("xmlns=").count(),
+            1,
+            "not declared twice: {src}"
+        );
+    }
+
+    // ------ flex properties on inline-level items ------
+
+    #[test]
+    fn an_inline_level_flex_item_still_grows() {
+        // `display` says what a box does with its own contents; whether it is a
+        // flex item is its parent's business. The two arms of the tree builder
+        // disagreed about that: the inline one dropped `flex-grow` on the
+        // floor, so google.com's `.AorTac` — `inline-block` with `flex-grow: 1`,
+        // holding the whole account bar — took its content width and left the
+        // bar pinned to the left of a 1565px row.
+        // An *empty* `display: inline` child of a flex container is dropped
+        // before it ever becomes an item, so this one is given content.
+        for display in ["inline-block", "block", "inline"] {
+            let root = laid_out(
+                "<body><div class=row><div class=a></div><div class=x>x</div></div></body>",
+                &format!(
+                    "body {{ margin: 0 }} .row {{ display: flex; width: 800px }}                      .a {{ width: 100px }} .x {{ display: {display}; flex-grow: 1 }}"
+                ),
+                800.0,
+            );
+            let row = first_box(&root, &|n| n.display == DisplayType::Flex).expect("the row");
+            let grower = row.children.last().expect("the second item");
+            assert_eq!(
+                grower.flex_grow, 1.0,
+                "display: {display} must not lose flex-grow"
+            );
+            assert_eq!(
+                grower.rect.width, 700.0,
+                "display: {display} should take the 700px left over"
+            );
+        }
+    }
+
+    #[test]
+    fn an_inline_level_flex_item_keeps_shrink_and_basis_too() {
+        let root = laid_out(
+            "<body><div class=row><div class=x></div></div></body>",
+            "body { margin: 0 } .row { display: flex; width: 800px }              .x { display: inline-block; flex-shrink: 0; flex-basis: 120px }",
+            800.0,
+        );
+        let row = first_box(&root, &|n| n.display == DisplayType::Flex).expect("the row");
+        let item = &row.children[0];
+        assert_eq!(item.flex_shrink, 0.0);
+        assert_eq!(item.flex_basis, FlexBasis::Pixels(120.0));
     }
 
     // ------ percentage heights ------

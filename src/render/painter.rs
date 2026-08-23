@@ -145,6 +145,7 @@ pub fn paint_page<'cache>(
                             deco.border_width,
                             deco.border_color,
                             deco.border_style,
+                            deco.border_radius,
                         );
                     }
 

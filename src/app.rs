@@ -1526,11 +1526,21 @@ impl MistilteinnApp {
 
         // Highlight focused page input with blue outline
         if let Some(focused_dom_id) = self.focused_page_input {
-            if let Some(rect) =
-                crate::layout::find_layout_rect_by_dom_id(&page.layout_root, focused_dom_id)
+            if let Some(focused) =
+                crate::layout::find_layout_box_by_dom_id(&page.layout_root, focused_dom_id)
             {
+                let rect = focused.rect;
                 let fx = rect.x - scroll_offset.0 + TAB_BAR_WIDTH as f32;
                 let fy = rect.y - scroll_offset.1 + ADDRESS_BAR_HEIGHT as f32;
+                // The ring follows the shape of the box it marks. Google's
+                // search box is a 26px-radius capsule, and a square ring drawn
+                // a pixel outside it looked like a stray box inside the page.
+                // Growing by one pixel grows the curve by the same.
+                let radius = if focused.border_radius > 0.0 {
+                    focused.border_radius + 1.0
+                } else {
+                    0.0
+                };
                 crate::render::draw_rect_borders(
                     &mut composite_buffer,
                     win_w,
@@ -1542,6 +1552,7 @@ impl MistilteinnApp {
                     [2.0, 2.0, 2.0, 2.0],
                     [[66, 133, 244, 255]; 4],
                     [crate::css::BorderStyle::Solid; 4],
+                    radius,
                 );
             }
         }
@@ -1651,6 +1662,7 @@ impl MistilteinnApp {
                     [1.0; 4],
                     [[118, 118, 118, 255]; 4],
                     [crate::css::BorderStyle::Solid; 4],
+                    0.0,
                 );
 
                 for (i, (_, label, selected)) in options.iter().enumerate() {
@@ -4159,6 +4171,7 @@ impl MistilteinnApp {
             [1.0; 4],
             [[150, 150, 155, 255]; 4],
             [crate::css::BorderStyle::Solid; 4],
+            0.0,
         );
 
         let query_color = if self.find_bar.matches.is_empty() && !self.find_bar.query.is_empty() {

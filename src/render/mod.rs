@@ -1611,39 +1611,11 @@ pub fn draw_rounded_rect_fill(
     let x_end = ((x + width) as i32).clamp(0, dest_width as i32) as usize;
     let y_end = ((y + height) as i32).clamp(0, dest_height as i32) as usize;
 
-    let r_sq = r * r;
-    let left_corner_cx = x + r;
-    let right_corner_cx = x + width - r;
-    let top_corner_cy = y + r;
-    let bottom_corner_cy = y + height - r;
-
     for dy in y_start..y_end {
         let py = dy as f32 + 0.5;
         for dx in x_start..x_end {
             let px = dx as f32 + 0.5;
-
-            // Check if pixel is inside rounded corner areas
-            let in_top_left = px < left_corner_cx && py < top_corner_cy;
-            let in_top_right = px > right_corner_cx && py < top_corner_cy;
-            let in_bottom_left = px < left_corner_cx && py > bottom_corner_cy;
-            let in_bottom_right = px > right_corner_cx && py > bottom_corner_cy;
-
-            let mut inside = true;
-            if in_top_left {
-                let dist_sq = (px - left_corner_cx).powi(2) + (py - top_corner_cy).powi(2);
-                inside = dist_sq <= r_sq;
-            } else if in_top_right {
-                let dist_sq = (px - right_corner_cx).powi(2) + (py - top_corner_cy).powi(2);
-                inside = dist_sq <= r_sq;
-            } else if in_bottom_left {
-                let dist_sq = (px - left_corner_cx).powi(2) + (py - bottom_corner_cy).powi(2);
-                inside = dist_sq <= r_sq;
-            } else if in_bottom_right {
-                let dist_sq = (px - right_corner_cx).powi(2) + (py - bottom_corner_cy).powi(2);
-                inside = dist_sq <= r_sq;
-            }
-
-            if inside {
+            if inside_rounded_rect(px, py, x, y, width, height, r) {
                 let idx = (dy * dest_width as usize + dx) * 4;
                 if idx + 3 < dest.len() {
                     blend_pixel(dest, idx, color, 1.0);
@@ -1653,7 +1625,109 @@ pub fn draw_rounded_rect_fill(
     }
 }
 
+/// Whether a point falls inside a rectangle whose corners are rounded by `r`.
+///
+/// Away from the corners this is the plain rectangle test; within a corner's
+/// square it is the distance to that corner's centre. Shared by the fill and
+/// the border so the two agree on where the edge is — a ring drawn against a
+/// different curve than the fill under it shows the fill leaking past it.
+fn inside_rounded_rect(px: f32, py: f32, x: f32, y: f32, width: f32, height: f32, r: f32) -> bool {
+    if px < x || py < y || px > x + width || py > y + height {
+        return false;
+    }
+    if r <= 0.0 {
+        return true;
+    }
+    let left = x + r;
+    let right = x + width - r;
+    let top = y + r;
+    let bottom = y + height - r;
+    let (cx, cy) = match (px < left, px > right, py < top, py > bottom) {
+        (true, _, true, _) => (left, top),
+        (_, true, true, _) => (right, top),
+        (true, _, _, true) => (left, bottom),
+        (_, true, _, true) => (right, bottom),
+        // Not in any corner square: the straight part of the edge.
+        _ => return true,
+    };
+    (px - cx).powi(2) + (py - cy).powi(2) <= r * r
+}
+
+/// Paint a border of uniform width as a ring between two rounded rectangles.
+///
+/// The straight-edge painter draws four rectangles, which is right up to the
+/// moment a box has `border-radius`: google.com's search box is a 26px-radius
+/// capsule with a 1px border, and four rectangles put a hard square outline
+/// around it. Everything else about the box was already rounded — only the
+/// outline was not.
+#[allow(clippy::too_many_arguments)]
+fn draw_rounded_rect_border(
+    dest: &mut [u8],
+    dest_width: u32,
+    dest_height: u32,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    thickness: f32,
+    radius: f32,
+    color: [u8; 4],
+) {
+    if width <= 0.0 || height <= 0.0 || thickness <= 0.0 || color[3] == 0 {
+        return;
+    }
+    let outer_r = radius.min(width / 2.0).min(height / 2.0);
+    // The inner edge is the outer one moved in by the border's width, which
+    // takes the same amount off the corner radius. A border thicker than the
+    // radius leaves a square inner corner, as CSS says it should.
+    let inner_r = (outer_r - thickness).max(0.0);
+    let inner_w = (width - thickness * 2.0).max(0.0);
+    let inner_h = (height - thickness * 2.0).max(0.0);
+
+    let x_start = (x as i32).max(0) as usize;
+    let y_start = (y as i32).max(0) as usize;
+    let x_end = ((x + width).ceil() as i32).clamp(0, dest_width as i32) as usize;
+    let y_end = ((y + height).ceil() as i32).clamp(0, dest_height as i32) as usize;
+
+    for dy in y_start..y_end {
+        let py = dy as f32 + 0.5;
+        for dx in x_start..x_end {
+            let px = dx as f32 + 0.5;
+            if !inside_rounded_rect(px, py, x, y, width, height, outer_r) {
+                continue;
+            }
+            let in_hole = inner_w > 0.0
+                && inner_h > 0.0
+                && inside_rounded_rect(
+                    px,
+                    py,
+                    x + thickness,
+                    y + thickness,
+                    inner_w,
+                    inner_h,
+                    inner_r,
+                );
+            if in_hole {
+                continue;
+            }
+            let idx = (dy * dest_width as usize + dx) * 4;
+            if idx + 3 < dest.len() {
+                blend_pixel(dest, idx, color, 1.0);
+            }
+        }
+    }
+}
+
 /// Draw 4-side borders around a rectangle.
+///
+/// `radius` is the box's `border-radius`. A rounded box whose four sides agree
+/// — same width, same colour, all solid — is painted as one ring, because that
+/// is the only case where a single curve describes the whole outline. Sides
+/// that differ still get the four-rectangle treatment: mitring a rounded
+/// corner between two different colours is a larger piece of work than the
+/// pages this engine targets need, and a square corner is a better answer than
+/// a wrong curve.
+#[allow(clippy::too_many_arguments)]
 pub fn draw_rect_borders(
     dest: &mut [u8],
     dest_width: u32,
@@ -1665,11 +1739,33 @@ pub fn draw_rect_borders(
     borders: [f32; 4], // [top, right, bottom, left]
     colors: [[u8; 4]; 4],
     styles: [BorderStyle; 4],
+    radius: f32,
 ) {
     if width <= 0.0 || height <= 0.0 {
         return;
     }
     let [top_w, right_w, bottom_w, left_w] = borders;
+
+    let uniform = top_w == right_w
+        && right_w == bottom_w
+        && bottom_w == left_w
+        && colors.iter().all(|c| *c == colors[0])
+        && styles.iter().all(|s| *s == BorderStyle::Solid);
+    if radius > 0.5 && uniform && top_w > 0.0 && colors[0][3] != 0 {
+        draw_rounded_rect_border(
+            dest,
+            dest_width,
+            dest_height,
+            x,
+            y,
+            width,
+            height,
+            top_w,
+            radius,
+            colors[0],
+        );
+        return;
+    }
 
     // Each side spans the full edge, so adjacent sides overlap in the corners.
     // Real browsers mitre the join; painting the full edge is close enough at
@@ -1987,6 +2083,92 @@ mod tests {
         assert_eq!(&dest[0..4], &[0, 0, 0, 0]);
     }
 
+    /// Whether the pixel at (x, y) has anything painted on it.
+    fn painted(dest: &[u8], stride: u32, x: u32, y: u32) -> bool {
+        let i = ((y * stride + x) * 4) as usize;
+        dest[i + 3] != 0
+    }
+
+    #[test]
+    fn a_rounded_border_leaves_its_corners_empty() {
+        // google.com's search box is a 26px-radius capsule with a 1px border.
+        // Four straight edges put a hard square outline around it, which is
+        // what made the box look rectangular next to Chrome's.
+        let mut dest = vec![0u8; 40 * 40 * 4];
+        draw_rect_borders(
+            &mut dest,
+            40,
+            40,
+            0.0,
+            0.0,
+            40.0,
+            40.0,
+            [1.0; 4],
+            [[0, 0, 255, 255]; 4],
+            [BorderStyle::Solid; 4],
+            10.0,
+        );
+
+        assert!(!painted(&dest, 40, 0, 0), "the top-left corner is cut away");
+        assert!(!painted(&dest, 40, 39, 0), "and the top-right");
+        assert!(!painted(&dest, 40, 0, 39), "and the bottom-left");
+        assert!(!painted(&dest, 40, 39, 39), "and the bottom-right");
+
+        // The straight run along each edge is still drawn.
+        assert!(painted(&dest, 40, 20, 0), "the top edge is painted");
+        assert!(painted(&dest, 40, 20, 39), "and the bottom");
+        assert!(painted(&dest, 40, 0, 20), "and the left");
+        assert!(painted(&dest, 40, 39, 20), "and the right");
+
+        // And the middle stays hollow — it is a ring, not a filled box.
+        assert!(!painted(&dest, 40, 20, 20), "the inside is not filled");
+    }
+
+    #[test]
+    fn a_square_corner_is_still_painted_without_a_radius() {
+        // The straight-edge path has to stay reachable: it is what draws every
+        // border that has no radius, and every one whose sides disagree.
+        let mut dest = vec![0u8; 40 * 40 * 4];
+        draw_rect_borders(
+            &mut dest,
+            40,
+            40,
+            0.0,
+            0.0,
+            40.0,
+            40.0,
+            [1.0; 4],
+            [[0, 0, 255, 255]; 4],
+            [BorderStyle::Solid; 4],
+            0.0,
+        );
+        assert!(painted(&dest, 40, 0, 0), "no radius means a square corner");
+    }
+
+    #[test]
+    fn sides_that_disagree_keep_their_square_corners() {
+        // Mitring a rounded corner between two colours is more than these
+        // pages need; a square corner beats a wrong curve.
+        let mut dest = vec![0u8; 40 * 40 * 4];
+        draw_rect_borders(
+            &mut dest,
+            40,
+            40,
+            0.0,
+            0.0,
+            40.0,
+            40.0,
+            [1.0, 4.0, 1.0, 1.0],
+            [[0, 0, 255, 255]; 4],
+            [BorderStyle::Solid; 4],
+            10.0,
+        );
+        assert!(
+            painted(&dest, 40, 0, 0),
+            "uneven widths fall back to straight edges"
+        );
+    }
+
     #[test]
     fn test_draw_rect_borders() {
         let mut dest = vec![0u8; 10 * 10 * 4];
@@ -2003,6 +2185,7 @@ mod tests {
             [1.0, 1.0, 1.0, 1.0],
             [color; 4],
             [BorderStyle::Solid; 4],
+            0.0,
         );
 
         // Top border at (2,2)
@@ -2421,6 +2604,7 @@ mod tests {
             [1.0, 0.0, 0.0, 0.0],
             [[0, 0, 0, 255]; 4],
             [BorderStyle::Dotted; 4],
+            0.0,
         );
 
         // 1px thickness → 1px on, 1px off.
@@ -2443,6 +2627,7 @@ mod tests {
             [2.0, 0.0, 0.0, 0.0],
             [[0, 0, 0, 255]; 4],
             [BorderStyle::Dashed; 4],
+            0.0,
         );
 
         // 2px thickness → 6px dash, 4px gap.
@@ -2469,6 +2654,7 @@ mod tests {
             [6.0, 0.0, 0.0, 0.0],
             [[0, 0, 0, 255]; 4],
             [BorderStyle::Double; 4],
+            0.0,
         );
 
         let row_painted = |y: usize| dest[(y * 20) * 4 + 3] != 0;
@@ -2494,6 +2680,7 @@ mod tests {
             [2.0; 4],
             [[255, 0, 0, 255]; 4],
             [BorderStyle::None; 4],
+            0.0,
         );
         assert!(dest.iter().all(|&b| b == 0));
     }
@@ -2517,6 +2704,7 @@ mod tests {
                 [255, 255, 0, 255],
             ],
             [BorderStyle::Solid; 4],
+            0.0,
         );
 
         // Sample the middle of each edge to stay clear of the corner overlaps.
