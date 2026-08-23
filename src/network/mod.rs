@@ -254,6 +254,55 @@ pub async fn fetch(url: &str) -> Result<FetchResult, NetworkError> {
     }
 }
 
+/// Submit a form's data with `POST`.
+///
+/// The counterpart to [`fetch`] for the other half of the web: a search box can
+/// get by with a query string, but signing in, adding to a cart and paying all
+/// send a body. `document_url` is the page the form was on, and is sent as the
+/// `Referer` and `Origin` — servers routinely refuse a POST without them,
+/// because that is how a cross-site forgery is told apart from a real
+/// submission.
+///
+/// There is deliberately no HTTP fallback here. Retrying a failed HTTPS request
+/// over plaintext would send whatever the user just typed — a password, an
+/// address, a card number — in the clear.
+pub async fn post_form(
+    url: &str,
+    body: &str,
+    document_url: &str,
+) -> Result<FetchResult, NetworkError> {
+    let mut request = client_for(url)
+        .post(url)
+        .header(
+            reqwest::header::CONTENT_TYPE,
+            "application/x-www-form-urlencoded",
+        )
+        .timeout(std::time::Duration::from_secs(20))
+        .body(body.to_string());
+
+    if !document_url.is_empty() {
+        request = request.header(reqwest::header::REFERER, document_url);
+        if let Some(origin) = security::Origin::parse(document_url) {
+            request = request.header(reqwest::header::ORIGIN, origin.serialize());
+        }
+    }
+
+    match request.send().await {
+        Ok(response) => into_fetch_result(response).await,
+        Err(e) => {
+            if security::is_certificate_error(&e) {
+                let host = security::host_of(url).unwrap_or_else(|| url.to_string());
+                log::warn!("certificate error for {host}: {e}");
+                return Err(NetworkError::Certificate {
+                    host,
+                    detail: e.to_string(),
+                });
+            }
+            Err(NetworkError::Http(e))
+        }
+    }
+}
+
 /// Describe an empty response, naming bot protection when the server admits to it.
 fn empty_response_detail(final_url: &str, status: u16, waf_action: Option<&str>) -> String {
     match waf_action {

@@ -255,6 +255,14 @@ pub struct MistilteinnApp {
     window_geometry_stale: bool,
 }
 
+/// What a navigation carries when it is a form submission rather than a link.
+struct PostBody {
+    /// The fields, already `application/x-www-form-urlencoded`.
+    body: String,
+    /// The page the form was on. Servers check it before accepting a POST.
+    referrer: String,
+}
+
 /// A scroll axis. The two scrollbars differ only in which coordinate they use,
 /// so the geometry is written once and read along one axis or the other.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1786,6 +1794,10 @@ impl MistilteinnApp {
         let w = self.content_width(self.window_width());
         let h = self.window_height() as f32 - ADDRESS_BAR_HEIGHT as f32;
 
+        // See `load_page_with_csp_and_sources`: focus is an id into the page
+        // being replaced, and does not carry over to the new one.
+        self.focused_page_input = None;
+
         let mut new_page = crate::page::Page::new(html_source, css_source, w, h);
         let zoom = self.active_zoom();
         if (zoom - 1.0).abs() > 0.001 {
@@ -1891,8 +1903,59 @@ impl MistilteinnApp {
         }
     }
 
+    /// Submit a form, and load whatever the server answers with.
+    ///
+    /// A GET form is an ordinary navigation to a URL carrying the fields; only
+    /// a POST needs its own path, because the fields travel in the body.
+    pub fn submit_form(&mut self, submission: crate::html::form::FormSubmission) {
+        use crate::html::form::FormMethod;
+
+        let referrer = self
+            .tab_manager
+            .get_active_tab_page()
+            .map(|page| page.page_url.clone())
+            .unwrap_or_default();
+
+        if !self.may_navigate_to(&submission.url) {
+            log::warn!(
+                "refused a form submission to the browser's own page: {}",
+                submission.url
+            );
+            return;
+        }
+
+        self.address_input = submission.url.clone();
+        match submission.method {
+            FormMethod::Get => self.load_url(&submission.url),
+            FormMethod::Post => {
+                let Some(handle) = self.tokio_rt.as_ref().map(|rt| rt.handle().clone()) else {
+                    log::error!("No tokio runtime available for submitting a form");
+                    return;
+                };
+                log::info!(
+                    "POST {} ({} bytes of form data)",
+                    submission.url,
+                    submission.body.len()
+                );
+                let post = PostBody {
+                    body: submission.body,
+                    referrer,
+                };
+                handle.block_on(self.navigate_async(&submission.url, Some(post), true));
+            }
+        }
+    }
+
     /// Load a page from a URL asynchronously with external CSS fetching.
     pub async fn load_url_async(&mut self, url: &str, push_history: bool) {
+        self.navigate_async(url, None, push_history).await;
+    }
+
+    /// Fetch a document and make it the active tab's page.
+    ///
+    /// `post` is what separates a form submission from a plain navigation: the
+    /// encoded fields, and the page they were filled in on.
+    async fn navigate_async(&mut self, url: &str, post: Option<PostBody>, push_history: bool) {
         // Set loading state and repaint so the indicator appears before the async fetch
         self.tab_manager.set_active_tab_loading(true);
         self.recompose();
@@ -1901,7 +1964,11 @@ impl MistilteinnApp {
         }
 
         // Fetch HTML
-        let fetch_result = match crate::network::fetch(url).await {
+        let fetched = match &post {
+            Some(post) => crate::network::post_form(url, &post.body, &post.referrer).await,
+            None => crate::network::fetch(url).await,
+        };
+        let fetch_result = match fetched {
             Ok(r) => r,
             Err(crate::network::NetworkError::Certificate { host, detail }) => {
                 // A certificate that cannot be verified is not a page-load
@@ -2500,6 +2567,12 @@ impl MistilteinnApp {
         let w = self.content_width(self.window_width());
         let h = self.window_height() as f32 - ADDRESS_BAR_HEIGHT as f32;
 
+        // Focus is a node id in the outgoing page's arena, and means something
+        // else entirely in the incoming one. Submitting a search used to leave
+        // it set, so the next keystroke went into whatever node happened to
+        // hold that id on the new page.
+        self.focused_page_input = None;
+
         let mut new_page = crate::page::Page::new_with_csp(html_source, css_source, w, h, csp);
         if let Some(url) = &base_url {
             new_page.page_url = url.to_string();
@@ -2787,59 +2860,51 @@ fn find_input_layout_at_pos(node: &crate::layout::LayoutNode, x: f32, y: f32) ->
     None
 }
 
-/// Constructs the appropriate search/form submit URL given a form input and query string.
-fn get_form_submit_url(page: &crate::page::Page, input_dom_id: u32, query_val: &str) -> String {
-    let handle = crate::html::DomHandle(crate::html::NodeId::from_raw(input_dom_id));
-    let mut param_name = "search".to_string();
-    let mut form_action = String::new();
+/// The request that submitting from this control would make.
+///
+/// `submitter` is the button that was pressed, if the submission came from
+/// pressing one rather than from Enter in a text field.
+///
+/// A control belonging to no form at all still gets an answer: a page's search
+/// box is often bare markup driven by script we do not run, and sending the
+/// words to a search engine is more use than doing nothing.
+fn form_submission_for(
+    page: &crate::page::Page,
+    control_dom_id: u32,
+    submitter: Option<u32>,
+) -> Option<crate::html::form::FormSubmission> {
+    use crate::html::form::{FormMethod, FormSubmission, build_submission, enclosing_form};
 
-    if let Some(input_node) = page.arena.get(handle) {
-        if let Some(name) = input_node.get_attribute("name") {
-            if !name.is_empty() {
-                param_name = name.to_string();
-            }
-        }
-
-        // Traverse ancestors to find <form>
-        let mut curr_id = input_node.parent;
-        while let Some(pid) = curr_id {
-            if let Some(pnode) = page.arena.get(crate::html::DomHandle(pid)) {
-                let tag = pnode
-                    .tag_name()
-                    .map(|t| t.to_string())
-                    .unwrap_or_default()
-                    .to_lowercase();
-                if tag == "form" {
-                    if let Some(action) = pnode.get_attribute("action") {
-                        form_action = action.to_string();
-                    }
-                    break;
-                }
-                curr_id = pnode.parent;
-            } else {
-                break;
-            }
-        }
+    if let Some(form_id) = enclosing_form(&page.arena, control_dom_id) {
+        return build_submission(
+            &page.arena,
+            form_id,
+            submitter,
+            &page.base_url(),
+            &page.page_url,
+        );
     }
 
-    if form_action.is_empty() {
-        if page.page_url.contains("wikipedia.org") {
-            format!(
-                "https://ja.wikipedia.org/wiki/Special:Search?search={}",
-                query_val
-            )
-        } else {
-            format!("https://www.google.com/search?q={}", query_val)
-        }
-    } else {
-        let base_resolved = crate::network::resolve_url(&page.base_url(), &form_action);
-        let delimiter = if base_resolved.contains('?') {
-            '&'
-        } else {
-            '?'
-        };
-        format!("{}{}{}={}", base_resolved, delimiter, param_name, query_val)
+    // A button that belongs to no form has nothing to send. The fallback below
+    // is for a text field the user typed into and pressed Enter in.
+    if submitter.is_some() {
+        return None;
     }
+
+    let query = page
+        .arena
+        .get_attribute(control_dom_id, "value")
+        .unwrap_or_default();
+    let query = query.trim();
+    if query.is_empty() {
+        return None;
+    }
+    let encoded = crate::html::form::encode_form_data(&[("q".to_string(), query.to_string())]);
+    Some(FormSubmission {
+        url: format!("https://www.google.com/search?{encoded}"),
+        method: FormMethod::Get,
+        body: String::new(),
+    })
 }
 
 impl MistilteinnApp {
@@ -4681,6 +4746,9 @@ impl ApplicationHandler for MistilteinnApp {
                                         let mut anchor_jump_target: Option<String> = None;
                                         let mut focus_moved = false;
                                         let mut control_to_toggle: Option<u32> = None;
+                                        let mut form_to_submit: Option<
+                                            crate::html::form::FormSubmission,
+                                        > = None;
 
                                         if let Some(tab) = self.tab_manager.active_tab_mut() {
                                             if let Some(ref mut page) = tab.page {
@@ -4724,6 +4792,29 @@ impl ApplicationHandler for MistilteinnApp {
                                                     dom_path.iter().rev().find_map(|&node_id| {
                                                         find_select_at_dom_id(&page.arena, node_id)
                                                     });
+
+                                                // Pressing a submit button sends
+                                                // the form it belongs to, and says
+                                                // which button did it — "save" and
+                                                // "delete" are often one form.
+                                                if !script_outcome.default_prevented {
+                                                    form_to_submit = dom_path
+                                                        .iter()
+                                                        .rev()
+                                                        .find(|&&node_id| {
+                                                            crate::html::form::is_submit_control(
+                                                                &page.arena,
+                                                                node_id,
+                                                            )
+                                                        })
+                                                        .and_then(|&node_id| {
+                                                            form_submission_for(
+                                                                page,
+                                                                node_id,
+                                                                Some(node_id),
+                                                            )
+                                                        });
+                                                }
 
                                                 let mut clicked_input = None;
                                                 let mut clicked_href: Option<String> = None;
@@ -4789,6 +4880,18 @@ impl ApplicationHandler for MistilteinnApp {
                                                     }
                                                 }
                                             }
+                                        }
+
+                                        // A pressed submit button outranks anything
+                                        // else the click landed on: the page is
+                                        // about to be replaced by the answer.
+                                        if let Some(submission) = form_to_submit {
+                                            log::info!(
+                                                "Submitting page form to: {}",
+                                                submission.url
+                                            );
+                                            self.submit_form(submission);
+                                            return;
                                         }
 
                                         // Execute in-page anchor jump or URL navigation
@@ -5359,7 +5462,7 @@ impl ApplicationHandler for MistilteinnApp {
                     } else if let Some(input_node_id) = self.focused_page_input {
                         use winit::keyboard::{Key, NamedKey};
                         let mut changed = false;
-                        let mut submit_url = None;
+                        let mut submission = None;
 
                         if let Some(tab) = self.tab_manager.active_tab_mut() {
                             if let Some(ref mut page) = tab.page {
@@ -5379,13 +5482,10 @@ impl ApplicationHandler for MistilteinnApp {
                                         }
                                     }
                                     Key::Named(NamedKey::Enter) => {
-                                        if !cur_val.trim().is_empty() {
-                                            submit_url = Some(get_form_submit_url(
-                                                page,
-                                                input_node_id,
-                                                cur_val.trim(),
-                                            ));
-                                        }
+                                        // Enter in a text field submits the
+                                        // form it sits in, with no button
+                                        // named — the same as any browser.
+                                        submission = form_submission_for(page, input_node_id, None);
                                     }
                                     Key::Character(c) => {
                                         for ch in c.chars() {
@@ -5406,10 +5506,9 @@ impl ApplicationHandler for MistilteinnApp {
                             }
                         }
 
-                        if let Some(url) = submit_url {
-                            log::info!("Submitting page form to: {}", url);
-                            self.address_input = url.clone();
-                            self.load_url(&url);
+                        if let Some(submission) = submission {
+                            log::info!("Submitting page form to: {}", submission.url);
+                            self.submit_form(submission);
                         } else if changed {
                             self.recompose();
                             if let Some(ref renderer) = self.renderer {
@@ -6497,20 +6596,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_get_form_submit_url() {
-        let mut page = crate::page::Page::new(
-            r#"<html><body>
-                <form action="/search" method="get">
-                    <input name="q" value="rust" />
-                </form>
-              </body></html>"#,
-            "",
-            800.0,
-            600.0,
-        );
-        page.page_url = "https://example.com/index.html".to_string();
-
+    /// The dom id of the first `<input>` the page laid out.
+    fn first_input_of(page: &crate::page::Page) -> u32 {
         fn find_input(
             node: &crate::layout::LayoutNode,
             arena: &crate::html::DomArena,
@@ -6538,8 +6625,74 @@ mod tests {
             None
         }
 
-        let input_id = find_input(&page.layout_root, &page.arena).expect("input node should exist");
-        let submit_url = get_form_submit_url(&page, input_id, "rust browser");
-        assert_eq!(submit_url, "https://example.com/search?q=rust browser");
+        find_input(&page.layout_root, &page.arena).expect("input node should exist")
+    }
+
+    /// A page whose one input holds `value`.
+    fn page_with_form(form: &str, value: &str) -> crate::page::Page {
+        let mut page = crate::page::Page::new(
+            &format!("<html><body>{form}</body></html>"),
+            "",
+            800.0,
+            600.0,
+        );
+        page.page_url = "https://example.com/index.html".to_string();
+        let input = first_input_of(&page);
+        page.set_input_value_and_recompute(input, value);
+        page
+    }
+
+    #[test]
+    fn enter_in_a_get_form_navigates_to_the_action_with_the_fields() {
+        let page = page_with_form(
+            r#"<form action="/search" method="get">
+                 <input type="hidden" name="ref" value="nb">
+                 <input name="q" value="">
+               </form>"#,
+            "rust browser",
+        );
+        let input = first_input_of(&page);
+        let submission = form_submission_for(&page, input, None).expect("a form to submit");
+
+        assert_eq!(submission.method, crate::html::form::FormMethod::Get);
+        // The space is encoded and the hidden field comes along — neither
+        // happened when this was a hand-built query string.
+        assert_eq!(
+            submission.url,
+            "https://example.com/search?ref=nb&q=rust+browser"
+        );
+    }
+
+    #[test]
+    fn enter_in_a_post_form_sends_the_fields_in_the_body() {
+        let page = page_with_form(
+            r#"<form action="/login" method="post">
+                 <input type="hidden" name="csrf" value="t0k">
+                 <input name="email" value="">
+               </form>"#,
+            "a@example.com",
+        );
+        let input = first_input_of(&page);
+        let submission = form_submission_for(&page, input, None).expect("a form to submit");
+
+        assert_eq!(submission.method, crate::html::form::FormMethod::Post);
+        assert_eq!(submission.url, "https://example.com/login");
+        assert_eq!(submission.body, "csrf=t0k&email=a%40example.com");
+    }
+
+    #[test]
+    fn enter_in_an_input_with_no_form_searches_the_web() {
+        let page = page_with_form(r#"<div><input name="q" value=""></div>"#, "rust browser");
+        let input = first_input_of(&page);
+        let submission = form_submission_for(&page, input, None).expect("a search to run");
+        assert_eq!(
+            submission.url,
+            "https://www.google.com/search?q=rust+browser"
+        );
+
+        // An empty box asks nothing, so pressing Enter in it does nothing.
+        let empty = page_with_form(r#"<div><input name="q" value=""></div>"#, "  ");
+        let input = first_input_of(&empty);
+        assert!(form_submission_for(&empty, input, None).is_none());
     }
 }
