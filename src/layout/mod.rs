@@ -1058,6 +1058,14 @@ fn build_layout_children<N, F>(
                         }
                     }
 
+                    // Whether this box *is* a run of text, rather than an
+                    // element that happens to hold some. `text_content` answers
+                    // only for a DOM text node, which is the distinction the
+                    // flex rules below need: `layout_node.text` is also how a
+                    // form control carries its value, its placeholder, or a
+                    // `<select>`'s chosen label.
+                    let is_bare_text = node.text_content().is_some();
+
                     let is_empty_whitespace = layout_node
                         .text
                         .as_deref()
@@ -1075,7 +1083,7 @@ fn build_layout_children<N, F>(
                         && (matches!(
                             layout_node.display,
                             DisplayType::Inline | DisplayType::InlineBlock
-                        ) || layout_node.text.is_some())
+                        ) || is_bare_text)
                     {
                         if anon_block.is_none() {
                             anon_block = Some(anonymous_block(parent));
@@ -1263,6 +1271,14 @@ fn build_layout_children<N, F>(
                         continue;
                     }
 
+                    // Whether this box *is* a run of text, rather than an
+                    // element that happens to hold some. `text_content` answers
+                    // only for a DOM text node, which is the distinction the
+                    // flex rules below need: `layout_node.text` is also how a
+                    // form control carries its value, its placeholder, or a
+                    // `<select>`'s chosen label.
+                    let is_bare_text = node.text_content().is_some();
+
                     // A flex or grid item is block-level whatever `display`
                     // said — CSS blockifies it, because there is no line for
                     // an inline box to sit on among flex items. Only bare text
@@ -1273,7 +1289,14 @@ fn build_layout_children<N, F>(
                     // laid out as blocks: `.mw-logo-container` is a `<span>`
                     // holding two `display: block` images, and both wordmarks
                     // were painted at the same spot, one on top of the other.
-                    if is_parent_flex_or_grid && layout_node.text.is_none() {
+                    //
+                    // "Bare text" has to mean a text node, not any box with
+                    // text on it. Asking `layout_node.text` dropped a typed-in
+                    // `<input>` out of the flex line — a form control keeps its
+                    // value there — so Amazon's email field collapsed from full
+                    // width to the 160px default the moment it was typed into,
+                    // inside a bordered box that stayed the width it was.
+                    if is_parent_flex_or_grid && !is_bare_text {
                         layout_node.display = match layout_node.display {
                             DisplayType::Inline | DisplayType::InlineBlock => DisplayType::Block,
                             DisplayType::InlineTable => DisplayType::Table,
@@ -1281,7 +1304,7 @@ fn build_layout_children<N, F>(
                         };
                     }
 
-                    if is_parent_flex_or_grid && layout_node.text.is_some() {
+                    if is_parent_flex_or_grid && is_bare_text {
                         if anon_block.is_none() {
                             anon_block = Some(anonymous_block(parent));
                         }
@@ -12635,6 +12658,54 @@ mod tests {
             (bar.rect.height - expected).abs() < 1.0,
             "the column is {}px tall for {expected}px of rows",
             bar.rect.height
+        );
+    }
+
+    #[test]
+    fn a_filled_in_control_is_still_a_flex_item() {
+        // A form control keeps its value in the same field a text run keeps its
+        // text, so "is this bare text?" was answering yes for a typed-in
+        // `<input>`. It was then wrapped in an anonymous item and stopped
+        // growing: Amazon's email field went from the full width of its
+        // bordered box to the 160px default the moment a character was typed,
+        // and the box around it stayed where it was.
+        let css = "body { margin: 0 } \
+                   #frame { display: flex; width: 600px } \
+                   #field { flex: 1 }";
+
+        let empty = page_boxes(
+            "<body><div id=frame><input id=field></div></body>",
+            css,
+            800.0,
+            600.0,
+        );
+        let filled = page_boxes(
+            "<body><div id=frame><input id=field value=\"someone@example.com\"></div></body>",
+            css,
+            800.0,
+            600.0,
+        );
+
+        let width_of = |root: &LayoutNode| {
+            let frame = first_box(root, &|n| matches!(n.display, DisplayType::Flex))
+                .expect("the flex container");
+            assert_eq!(
+                frame.children.len(),
+                1,
+                "the control is the container's own child, not wrapped in an anonymous box"
+            );
+            frame.children[0].rect.width
+        };
+
+        assert!(
+            (width_of(&empty) - width_of(&filled)).abs() < 1.0,
+            "an empty field is {}px and a filled one {}px; typing must not resize the box",
+            width_of(&empty),
+            width_of(&filled)
+        );
+        assert!(
+            width_of(&filled) > 500.0,
+            "the field should grow to fill its container, not sit at the default width"
         );
     }
 

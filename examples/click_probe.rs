@@ -94,8 +94,15 @@ async fn main() {
             eprintln!("no field named {field:?}");
             continue;
         };
+        let before = rect_of(&page.layout_root, dom_id);
         page.set_input_value_and_recompute(dom_id, value);
-        println!("typed {value:?} into {}", describe(&page, dom_id));
+        let after = rect_of(&page.layout_root, dom_id);
+        println!(
+            "typed {value:?} into {}\n  box before: {:?}\n  box after:  {:?}",
+            describe(&page, dom_id),
+            before.map(|r| (r.x, r.y, r.width, r.height)),
+            after.map(|r| (r.x, r.y, r.width, r.height))
+        );
     }
 
     let (x, y) = match by_id {
