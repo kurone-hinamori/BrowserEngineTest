@@ -7487,12 +7487,35 @@ fn hit_test_dom_path_inner(node: &LayoutNode, x: f32, y: f32, path: &mut Vec<u32
                                 x_offset += *width;
                             }
                             InlineBox::Element {
-                                width, dom_node_id, ..
+                                child_index,
+                                width,
+                                dom_node_id,
+                                ..
                             } => {
                                 if x >= x_offset && x <= x_offset + *width {
                                     if let Some(id) = dom_node_id {
-                                        if !path.contains(id) {
-                                            path.push(*id);
+                                        // An element on a line still has a box
+                                        // of its own, and things live inside
+                                        // it: an inline-block button holds the
+                                        // `<input type=submit>` that actually
+                                        // sends the form, laid out over the
+                                        // label. Stopping at the line would
+                                        // leave every one of them unclickable,
+                                        // so the element's own box is walked
+                                        // into rather than merely named.
+                                        match node
+                                            .children
+                                            .get(*child_index)
+                                            .filter(|child| child.rect.contains(x, y))
+                                        {
+                                            Some(child) => {
+                                                hit_test_dom_path_inner(child, x, y, path)
+                                            }
+                                            None => {
+                                                if !path.contains(id) {
+                                                    path.push(*id);
+                                                }
+                                            }
                                         }
                                         found = true;
                                         break;
@@ -11328,6 +11351,45 @@ mod tests {
         // Click on normal text at x=30, y=20
         assert_eq!(hit_test_interactive(&root, 30.0, 20.0), None);
         assert_eq!(hit_test_dom_path(&root, 30.0, 20.0), vec![0u32]);
+    }
+
+    /// A click on an inline-block has to reach what is inside it.
+    ///
+    /// This is how every button on Amazon's sign-in is built: an
+    /// inline-block `<span>` carrying the label, with the real
+    /// `<input type="submit">` laid over it absolutely. The span shows up in
+    /// its parent's line boxes, and stopping the hit test there left the
+    /// input — and so the whole form — unreachable: the button looked
+    /// pressable and did nothing at all.
+    #[test]
+    fn test_hit_test_descends_into_an_inline_block_on_a_line() {
+        let mut root = LayoutNode::new(Rect::new(0.0, 0.0, 800.0, 600.0));
+        root.dom_node_id = Some(0);
+
+        // The inline-block's own box, with the submit control over it.
+        let mut button = LayoutNode::new(Rect::new(0.0, 10.0, 200.0, 30.0));
+        button.dom_node_id = Some(1);
+        let mut submit = LayoutNode::new(Rect::new(0.0, 10.0, 200.0, 30.0));
+        submit.dom_node_id = Some(2);
+        button.absolute_children.push(submit);
+        root.add_child(button);
+
+        root.line_boxes = Some(vec![LineBox {
+            y: 10.0,
+            x: 0.0,
+            baseline_y: 30.0,
+            height: 30.0,
+            boxes: vec![InlineBox::Element {
+                child_index: 0,
+                width: 200.0,
+                height: 30.0,
+                baseline_offset: 0.0,
+                dom_node_id: Some(1),
+                interaction_type: InteractionType::None,
+            }],
+        }]);
+
+        assert_eq!(hit_test_dom_path(&root, 100.0, 25.0), vec![0u32, 1, 2]);
     }
 
     // ------ W2-6: intrinsic widths (`max-content` / `min-content` / `fit-content`) ------
