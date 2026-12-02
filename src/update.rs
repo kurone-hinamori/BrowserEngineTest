@@ -10,7 +10,7 @@ pub fn check_and_update() {
     let result = (|| -> Result<self_update::Status, Box<dyn std::error::Error>> {
         let status = self_update::backends::github::Update::configure()
             .repo_owner("kurone-hinamori")
-            .repo_name("Mistilteinn")
+            .repo_name("BrowserEngineTest")
             .bin_name("mistilteinn")
             .show_download_progress(true)
             .no_confirm(true)

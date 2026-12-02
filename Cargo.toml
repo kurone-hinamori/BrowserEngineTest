@@ -4,7 +4,7 @@ version = "0.3.0"
 edition = "2024"
 authors = ["kurone-hinamori"]
 license = "MIT"
-repository = "https://github.com/kurone-hinamori/Mistilteinn"
+repository = "https://github.com/kurone-hinamori/BrowserEngineTest"
 default-run = "mistilteinn"
 
 [lib]
