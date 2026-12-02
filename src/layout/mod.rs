@@ -147,6 +147,10 @@ pub struct LayoutNode {
     pub offsets: [Option<f32>; 4],
     /// Absolutely positioned children extracted from the normal flow.
     pub absolute_children: Vec<LayoutNode>,
+    /// Computed font size in pixels (copied from CSS ComputedValues).
+    pub font_size: f32,
+    /// Computed font family (copied from CSS ComputedValues).
+    pub font_family: String,
 }
 
 impl LayoutNode {
@@ -177,6 +181,8 @@ impl LayoutNode {
             position: PositionType::Static,
             offsets: [None, None, None, None],
             absolute_children: Vec::new(),
+            font_size: 16.0,
+            font_family: String::new(),
         }
     }
 
@@ -265,6 +271,8 @@ where
         root_styles.offset_bottom,
         root_styles.offset_left,
     ];
+    root_layout.font_size = root_styles.font_size;
+    root_layout.font_family = root_styles.font_family.clone();
 
     if let Some(node) = root_dom {
         build_layout_children(&mut root_layout, &node.children_ids(), styles, get_node, 0);
@@ -315,6 +323,8 @@ fn build_layout_children<N, F>(
                     layout_node.margin = child_styles.margin;
                     layout_node.background_color = child_styles.background_color;
                     layout_node.color = child_styles.color;
+                    layout_node.font_size = child_styles.font_size;
+                    layout_node.font_family = child_styles.font_family.clone();
                     // Copy flexbox properties
                     layout_node.flex_direction = child_styles.flex_direction;
                     layout_node.flex_wrap = child_styles.flex_wrap;
@@ -365,6 +375,8 @@ fn build_layout_children<N, F>(
                     layout_node.margin = child_styles.margin;
                     layout_node.background_color = child_styles.background_color;
                     layout_node.color = child_styles.color;
+                    layout_node.font_size = child_styles.font_size;
+                    layout_node.font_family = child_styles.font_family.clone();
 
                     // Copy overflow and positioning properties
                     layout_node.overflow = child_styles.overflow_x;
@@ -836,9 +848,7 @@ fn compute_block_height(node: &LayoutNode, depth: usize) -> f32 {
 /// Compute the height of an inline node (used as a line box).
 /// Uses the estimated font-size * 1.2 as the line-height per CSS spec.
 fn compute_inline_height(node: &LayoutNode) -> f32 {
-    // TODO: use actual ComputedValues.font_size once available in LayoutNode
-    let font_size = 16.0; // default CSS initial value
-    let line_height = font_size * 1.2;
+    let line_height = node.font_size * 1.2;
     line_height + node.padding[0] + node.padding[2]
 }
 
@@ -1443,7 +1453,7 @@ fn build_inline_boxes(_parent: &LayoutNode, children: &[LayoutNode]) -> Vec<Inli
                     text: text.clone(),
                     width: 0.0, // measured in Step A3 with TextRenderer
                     color: child.color,
-                    font_size: 16.0, // default; will be enriched when CSS font-size is on LayoutNode
+                    font_size: child.font_size,
                 });
             }
         } else if matches!(
@@ -1480,7 +1490,7 @@ fn build_inline_boxes_from_slice(_parent: &LayoutNode, children: &[LayoutNode]) 
                     text: text.clone(),
                     width: 0.0,
                     color: child.color,
-                    font_size: 16.0,
+                    font_size: child.font_size,
                 });
             }
         } else if matches!(
@@ -2015,7 +2025,7 @@ pub fn collect_text_nodes(node: &LayoutNode) -> Vec<TextInfo> {
                 width: node.rect.width,
                 text: text.clone(),
                 color,
-                font_size: 16.0, // Default; will be enriched when CSS font-size is available
+                font_size: node.font_size,
             });
         }
     }
@@ -3662,6 +3672,9 @@ mod tests {
         assert_eq!(node.position, PositionType::Static);
         assert_eq!(node.offsets, [None, None, None, None]);
         assert!(node.absolute_children.is_empty());
+        // Font size defaults to 16px (CSS initial value)
+        assert_eq!(node.font_size, 16.0);
+        assert_eq!(node.font_family, "");
     }
 
     #[test]
@@ -3702,6 +3715,97 @@ mod tests {
         assert_eq!(root_layout.position, PositionType::Relative);
         assert_eq!(root_layout.offsets[0], Some(10.0)); // top = 10px
         assert_eq!(root_layout.offsets[3], Some(-5.0)); // left = -5px
+    }
+
+    #[test]
+    fn test_font_size_propagates_to_root() {
+        // Verify build_layout_tree copies font_size from computed styles to the root node.
+        let arena = crate::html::parse_html("<div><p>hello</p></div>");
+        let stylesheet = crate::css::parser::parse_stylesheet("div { font-size: 24px; }");
+        let styles = crate::css::compute_styles_for_tree(&arena, &stylesheet);
+
+        let nodes = arena.nodes.borrow();
+        let div_id = nodes.iter().position(|n| {
+            n.is_element()
+                && n.tag_name()
+                    .map(|t| t.to_string() == "div")
+                    .unwrap_or(false)
+        });
+        drop(nodes);
+
+        let div_id = div_id.expect("Expected to find a <div> node");
+
+        let root_layout = build_layout_tree(
+            div_id as u32,
+            &styles,
+            |id| {
+                let handle = crate::html::DomHandle(crate::html::NodeId::from_raw(id));
+                arena.get(handle)
+            },
+            800.0,
+        );
+
+        assert_eq!(root_layout.font_size, 24.0);
+    }
+
+    #[test]
+    fn test_font_size_propagates_to_children() {
+        // Verify build_layout_children copies font_size for block children.
+        let arena = crate::html::parse_html("<div><p class=\"small\">text</p><p class=\"big\">bigger</p></div>");
+        let stylesheet = crate::css::parser::parse_stylesheet(
+            ".small { font-size: 12px; } .big { font-size: 20px; }",
+        );
+        let styles = crate::css::compute_styles_for_tree(&arena, &stylesheet);
+
+        let nodes = arena.nodes.borrow();
+        let div_id = nodes.iter().position(|n| {
+            n.is_element()
+                && n.tag_name()
+                    .map(|t| t.to_string() == "div")
+                    .unwrap_or(false)
+        });
+        drop(nodes);
+
+        let div_id = div_id.expect("Expected to find a <div> node");
+
+        let root_layout = build_layout_tree(
+            div_id as u32,
+            &styles,
+            |id| {
+                let handle = crate::html::DomHandle(crate::html::NodeId::from_raw(id));
+                arena.get(handle)
+            },
+            800.0,
+        );
+
+        // First <p> child should have font_size = 12px
+        assert!(!root_layout.children.is_empty(), "Expected at least one child");
+        assert_eq!(root_layout.children[0].font_size, 12.0);
+
+        // Second <p> child should have font_size = 20px
+        assert!(root_layout.children.len() >= 2, "Expected at least two children");
+        assert_eq!(root_layout.children[1].font_size, 20.0);
+    }
+
+    #[test]
+    fn test_inline_height_uses_font_size() {
+        // A node with font_size=12 should have smaller inline height than default (16px).
+        let mut small_node = LayoutNode::new(Rect::new(0.0, 0.0, 100.0, 20.0));
+        small_node.font_size = 12.0;
+        small_node.text = Some("hi".to_string());
+
+        let mut default_node = LayoutNode::new(Rect::new(0.0, 0.0, 100.0, 20.0));
+        default_node.font_size = 16.0; // default
+        default_node.text = Some("hi".to_string());
+
+        let small_height = compute_inline_height(&small_node);
+        let default_height = compute_inline_height(&default_node);
+
+        // 12px font: line_height = 12 * 1.2 = 14.4, + padding (0) = 14.4
+        // 16px font: line_height = 16 * 1.2 = 19.2, + padding (0) = 19.2
+        assert!((small_height - 14.4).abs() < 0.01);
+        assert!((default_height - 19.2).abs() < 0.01);
+        assert!(small_height < default_height, "12px text should be shorter than 16px");
     }
 
     // ---- Positioning Tests (Track D) ----
