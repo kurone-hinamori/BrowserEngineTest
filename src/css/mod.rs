@@ -317,6 +317,15 @@ pub fn compute_styles_for_tree(
             computed = computed.from_declaration(decl);
         }
 
+        // Pass 3: Inline `style` attribute — highest specificity per CSS spec.
+        // Applied after stylesheet cascade but before inheritance propagation.
+        if let Some(style_attr) = node.get_attr("style") {
+            let inline_decls = parse_declarations(style_attr);
+            for decl in &inline_decls {
+                computed = computed.from_declaration(decl);
+            }
+        }
+
         result.insert(node_id, computed);
     }
 
@@ -1464,5 +1473,171 @@ mod tests {
         } else {
             assert!(false, "Expected to find both <div> and <p> nodes");
         }
+    }
+
+    // ------ Inline Style Attribute Tests ------
+
+    #[test]
+    fn inline_style_applied() {
+        // A node with an inline style attribute gets those styles applied
+        let arena = crate::html::parse_html(r#"<div style="color: blue;">Test</div>"#);
+        let stylesheet = parser::parse_stylesheet(""); // no stylesheet rules
+        let styles = compute_styles_for_tree(&arena, &stylesheet);
+
+        let nodes = arena.nodes.borrow();
+        let div_id = nodes.iter().position(|n| {
+            n.is_element()
+                && n.tag_name()
+                    .map(|t| t.to_string() == "div")
+                    .unwrap_or(false)
+        });
+        let div_styles = styles
+            .get(&(div_id.unwrap() as u32))
+            .expect("div has styles");
+        assert_eq!(div_styles.color, Some([0, 0, 255, 255])); // blue
+    }
+
+    #[test]
+    fn inline_style_overrides_stylesheet() {
+        // Inline style has higher specificity than any stylesheet selector
+        let arena = crate::html::parse_html(r#"<div id="mydiv" style="color: green;">Test</div>"#);
+        let stylesheet = parser::parse_stylesheet("div { color: red; } #mydiv { color: blue; }");
+        let styles = compute_styles_for_tree(&arena, &stylesheet);
+
+        let nodes = arena.nodes.borrow();
+        let div_id = nodes.iter().position(|n| {
+            n.is_element()
+                && n.tag_name()
+                    .map(|t| t.to_string() == "div")
+                    .unwrap_or(false)
+        });
+        let div_styles = styles
+            .get(&(div_id.unwrap() as u32))
+            .expect("div has styles");
+        // Inline style wins over both type and ID selectors → green
+        assert_eq!(div_styles.color, Some([0, 128, 0, 255]));
+    }
+
+    #[test]
+    fn inline_style_multiple_properties() {
+        // Multiple properties in a single inline style attribute
+        let arena = crate::html::parse_html(
+            r#"<div style="color: red; font-size: 20px; background-color: yellow;">Test</div>"#,
+        );
+        let stylesheet = parser::parse_stylesheet("");
+        let styles = compute_styles_for_tree(&arena, &stylesheet);
+
+        let nodes = arena.nodes.borrow();
+        let div_id = nodes.iter().position(|n| {
+            n.is_element()
+                && n.tag_name()
+                    .map(|t| t.to_string() == "div")
+                    .unwrap_or(false)
+        });
+        let div_styles = styles
+            .get(&(div_id.unwrap() as u32))
+            .expect("div has styles");
+        assert_eq!(div_styles.color, Some([255, 0, 0, 255])); // red
+        assert_eq!(div_styles.font_size, 20.0);
+        assert_eq!(div_styles.background_color, Some([255, 255, 0, 255])); // yellow
+    }
+
+    #[test]
+    fn inline_style_combines_with_stylesheet() {
+        // Inline style sets color, stylesheet sets font-size — both should apply
+        let arena = crate::html::parse_html(r#"<div style="color: red;">Test</div>"#);
+        let stylesheet = parser::parse_stylesheet("div { font-size: 18px; }");
+        let styles = compute_styles_for_tree(&arena, &stylesheet);
+
+        let nodes = arena.nodes.borrow();
+        let div_id = nodes.iter().position(|n| {
+            n.is_element()
+                && n.tag_name()
+                    .map(|t| t.to_string() == "div")
+                    .unwrap_or(false)
+        });
+        let div_styles = styles
+            .get(&(div_id.unwrap() as u32))
+            .expect("div has styles");
+        assert_eq!(div_styles.color, Some([255, 0, 0, 255])); // from inline
+        assert_eq!(div_styles.font_size, 18.0);              // from stylesheet
+    }
+
+    #[test]
+    fn inline_style_overrides_important() {
+        // Inline style has higher specificity than !important in stylesheets
+        let arena = crate::html::parse_html(r#"<div style="color: red;">Test</div>"#);
+        let stylesheet = parser::parse_stylesheet("div { color: blue !important; }");
+        let styles = compute_styles_for_tree(&arena, &stylesheet);
+
+        let nodes = arena.nodes.borrow();
+        let div_id = nodes.iter().position(|n| {
+            n.is_element()
+                && n.tag_name()
+                    .map(|t| t.to_string() == "div")
+                    .unwrap_or(false)
+        });
+        let div_styles = styles
+            .get(&(div_id.unwrap() as u32))
+            .expect("div has styles");
+        // Inline style wins over !important → red
+        assert_eq!(div_styles.color, Some([255, 0, 0, 255]));
+    }
+
+    #[test]
+    fn inline_style_with_inheritance() {
+        // Inline style on parent, child inherits (unless overridden)
+        let arena = crate::html::parse_html(r#"<div style="color: red;"><span>child</span></div>"#);
+        let stylesheet = parser::parse_stylesheet("");
+        let styles = compute_styles_for_tree(&arena, &stylesheet);
+
+        let nodes = arena.nodes.borrow();
+        let div_id = nodes.iter().position(|n| {
+            n.is_element()
+                && n.tag_name()
+                    .map(|t| t.to_string() == "div")
+                    .unwrap_or(false)
+        });
+        let span_id = nodes.iter().position(|n| {
+            n.is_element()
+                && n.tag_name()
+                    .map(|t| t.to_string() == "span")
+                    .unwrap_or(false)
+        });
+
+        let div_styles = styles.get(&(div_id.unwrap() as u32)).expect("div has styles");
+        assert_eq!(div_styles.color, Some([255, 0, 0, 255])); // red from inline
+
+        if let Some(sid) = span_id {
+            let span_styles = styles.get(&(sid as u32)).expect("span has styles");
+            assert_eq!(
+                span_styles.color,
+                Some([255, 0, 0, 255]),
+                "color should inherit from parent's inline style"
+            );
+        } else {
+            assert!(false, "Expected to find a <span> node");
+        }
+    }
+
+    #[test]
+    fn inline_style_no_style_attribute() {
+        // Node without style attribute works normally (no panic)
+        let arena = crate::html::parse_html("<div>No inline style</div>");
+        let stylesheet = parser::parse_stylesheet("div { color: green; }");
+        let styles = compute_styles_for_tree(&arena, &stylesheet);
+
+        assert!(!styles.is_empty());
+        let nodes = arena.nodes.borrow();
+        let div_id = nodes.iter().position(|n| {
+            n.is_element()
+                && n.tag_name()
+                    .map(|t| t.to_string() == "div")
+                    .unwrap_or(false)
+        });
+        let div_styles = styles
+            .get(&(div_id.unwrap() as u32))
+            .expect("div has styles");
+        assert_eq!(div_styles.color, Some([0, 128, 0, 255])); // green from stylesheet
     }
 }
