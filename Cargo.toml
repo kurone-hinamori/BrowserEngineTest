@@ -2,8 +2,9 @@
 name = "mistilteinn"
 version = "0.3.0"
 edition = "2024"
-authors = ["haine"]
+authors = ["kurone-hinamori"]
 license = "MIT"
+repository = "https://github.com/kurone-hinamori/Mistilteinn"
 default-run = "mistilteinn"
 
 [lib]

@@ -9,7 +9,7 @@ pub fn check_and_update() {
     // We run the update logic inside a closure to cleanly handle errors via `?`
     let result = (|| -> Result<self_update::Status, Box<dyn std::error::Error>> {
         let status = self_update::backends::github::Update::configure()
-            .repo_owner("haine-sarashina")
+            .repo_owner("kurone-hinamori")
             .repo_name("Mistilteinn")
             .bin_name("mistilteinn")
             .show_download_progress(true)
