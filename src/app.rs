@@ -7,6 +7,7 @@ use winit::{
 
 use crate::render::text::TextRenderer;
 use crate::render::{ColorF, RectClip, Renderer, layout_to_clip};
+use crate::render::MAX_RECTS;
 
 /// Chrome layout constants.
 const TAB_BAR_WIDTH: u32 = 200;
@@ -135,7 +136,7 @@ impl MistilteinnApp {
 
         // Shift page content by chrome offset and apply scroll, then convert to clip space
         let mut page_clip_rects: Vec<(RectClip, Option<[u8; 4]>)> = Vec::new();
-        for (mut r, c) in rects.into_iter().take(32) {
+        for (mut r, c) in rects.into_iter().take(MAX_RECTS) {
             // Apply scroll offset by shifting rect position
             r.x -= scroll_offset.0;
             r.y -= scroll_offset.1;
@@ -164,7 +165,7 @@ impl MistilteinnApp {
         let mut all_colors: Vec<ColorF> = chrome_colors;
 
         for (rect, color) in page_clip_rects {
-            if all_rects.len() < 64 {
+            if all_rects.len() < MAX_RECTS {
                 all_rects.push(rect);
                 all_colors.push(if let Some(col) = color {
                     crate::render::color_u8_to_f32(col)
@@ -333,7 +334,7 @@ impl MistilteinnApp {
         let rects = page.collect_rects();
         let clip_rects: Vec<_> = rects
             .into_iter()
-            .take(64)
+            .take(MAX_RECTS)
             .filter_map(|(mut r, c)| {
                 // Apply scroll offset by shifting rect position
                 r.x -= scroll_offset.0;
