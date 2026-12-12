@@ -10,8 +10,9 @@ Chromium ベースのブラウザへ方針転換したため、独自エンジ�
 `aruto` に改めた後、内部名称も全面的に `aruto` へ改称しました:
 クレート名、内部 URL スキーム (`aruto://`)、環境変数 `ARUTO_URL` / `ARUTO_GEOLOCATION`、
 プロファイルディレクトリ (`%APPDATA%\aruto`)、インストーラーのレジストリキー。
-インストーラーは新しい UpgradeCode を使うため、旧 Mistilteinn のインストールを
-置き換え・削除しません。
+インストーラーは新しい UpgradeCode とコンポーネント GUID を使うため、旧 Mistilteinn の
+インストールを置き換え・削除しません。旧プロファイル（`%APPDATA%\Mistilteinn`）の
+ブックマークやクッキーは自動では移らず、aruto は旧データを読みません。
 
 - 保存時点の最終状態: タグ `engine-final`
 - マージしなかった古い試作: `archive/*` ブランチ
