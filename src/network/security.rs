@@ -637,8 +637,8 @@ mod tests {
         // `data:` document from reaching another one.
         assert!(!same_origin("data:text/html,x", "data:text/html,x"));
         assert!(!same_origin(
-            "mistilteinn://bookmarks",
-            "mistilteinn://bookmarks"
+            "aruto://bookmarks",
+            "aruto://bookmarks"
         ));
     }
 
@@ -935,7 +935,7 @@ mod tests {
             host_of("https://untrusted.example:8443/page"),
             Some("untrusted.example".to_string())
         );
-        assert_eq!(host_of("mistilteinn://bookmarks"), None);
+        assert_eq!(host_of("aruto://bookmarks"), None);
     }
 
     #[test]

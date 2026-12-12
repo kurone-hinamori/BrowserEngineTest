@@ -11,7 +11,7 @@
 //! real browser's data.
 //!
 //! `--clear` empties the jar first, which is what the browser's own
-//! `mistilteinn://cookies` page does.
+//! `aruto://cookies` page does.
 
 #[tokio::main]
 async fn main() {
@@ -24,7 +24,7 @@ async fn main() {
         std::process::exit(2);
     }
 
-    let jar = mistilteinn::network::cookie_jar();
+    let jar = aruto::network::cookie_jar();
     if args.iter().any(|a| a == "--clear") {
         jar.clear();
         println!("cleared the jar");
@@ -42,7 +42,7 @@ async fn main() {
     report("before");
 
     for url in urls {
-        match mistilteinn::network::fetch(url).await {
+        match aruto::network::fetch(url).await {
             Ok(response) => println!(
                 "\nfetched {} — {} bytes",
                 response.final_url,
@@ -53,6 +53,6 @@ async fn main() {
     }
 
     report("after");
-    mistilteinn::network::save_cookies();
+    aruto::network::save_cookies();
     println!("\nsaved");
 }

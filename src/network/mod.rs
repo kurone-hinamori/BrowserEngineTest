@@ -55,7 +55,7 @@ const CHARSET_PRESCAN_BYTES: usize = 1024;
 /// The scheme of pages the browser itself produces, as opposed to pages it
 /// fetched. They are a separate origin from any site, and some of them can act
 /// on the user's behalf, so a site must never be able to navigate to one.
-pub const INTERNAL_SCHEME: &str = "mistilteinn://";
+pub const INTERNAL_SCHEME: &str = "aruto://";
 
 /// Result of a network fetch, including the resolved (post-redirect) URL.
 pub struct FetchResult {
@@ -1317,9 +1317,9 @@ mod tests {
         let jar = cookie_jar();
         jar.add_cookie_str(
             "wired=yes; Path=/",
-            &"https://mistilteinn.test/".parse().unwrap(),
+            &"https://aruto.test/".parse().unwrap(),
         );
-        assert_eq!(cookies_for(jar, "https://mistilteinn.test/"), "wired=yes");
+        assert_eq!(cookies_for(jar, "https://aruto.test/"), "wired=yes");
 
         // And the client is genuinely one instance, not rebuilt per call.
         assert!(std::ptr::eq(http_client(), http_client()));

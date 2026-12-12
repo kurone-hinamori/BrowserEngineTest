@@ -10,7 +10,7 @@
 //! list is the only place that shows it.
 //!
 //! `kind` is `image`, `text` or `decoration`.
-use mistilteinn::layout::PaintItem;
+use aruto::layout::PaintItem;
 
 #[path = "common/mod.rs"]
 mod common;
@@ -31,7 +31,7 @@ async fn main() {
     let (w, h) = (num(3, dw), num(4, dh));
 
     let page = common::load(source, w, h, kind == "image").await;
-    let display_list = mistilteinn::layout::build_display_list_with_scroll(
+    let display_list = aruto::layout::build_display_list_with_scroll(
         &page.layout_root,
         (0.0, 0.0),
         (w, h * 100.0),

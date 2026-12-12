@@ -25,19 +25,19 @@ jobs:
 
       - name: Create ZIP archive
         run: |
-          Compress-Archive -Path target/release/mistilteinn.exe -DestinationPath mistilteinn-x86_64-pc-windows-msvc.zip
+          Compress-Archive -Path target/release/aruto.exe -DestinationPath aruto-x86_64-pc-windows-msvc.zip
 
       - name: Install cargo-wix
         run: cargo install cargo-wix
 
       - name: Build MSI installer
-        run: cargo wix --no-build -p mistilteinn
+        run: cargo wix --no-build -p aruto
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            mistilteinn-x86_64-pc-windows-msvc.zip
+            aruto-x86_64-pc-windows-msvc.zip
             target/wix/*.msi
           draft: false
           prerelease: false

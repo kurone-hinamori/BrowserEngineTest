@@ -17,7 +17,7 @@ pub fn profile_dir() -> Option<PathBuf> {
     let base = std::env::var_os("APPDATA")
         .or_else(|| std::env::var_os("XDG_DATA_HOME"))
         .or_else(|| std::env::var_os("HOME"))?;
-    Some(PathBuf::from(base).join("Mistilteinn"))
+    Some(PathBuf::from(base).join("aruto"))
 }
 
 /// One file inside the profile directory.

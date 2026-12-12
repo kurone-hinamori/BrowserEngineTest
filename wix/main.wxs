@@ -60,8 +60,8 @@
 
     <Product
         Id='*'
-        Name='mistilteinn'
-        UpgradeCode='C44C3709-882C-43C0-A5C2-B5EA76211941'
+        Name='aruto'
+        UpgradeCode='C2CA2B7C-7B95-4AE5-AFD9-E1771EB53432'
         Manufacturer='kurone-hinamori'
         Language='1033'
         Codepage='1252'
@@ -83,14 +83,14 @@
             DowngradeErrorMessage='A newer version of [ProductName] is already installed. Setup will now exit.'/>
 
         <Media Id='1' Cabinet='media1.cab' EmbedCab='yes' DiskPrompt='CD-ROM #1'/>
-        <Property Id='DiskPrompt' Value='mistilteinn Installation'/>
+        <Property Id='DiskPrompt' Value='aruto Installation'/>
 
         <Directory Id='TARGETDIR' Name='SourceDir'>
             <Directory Id="ProgramMenuFolder">
-                <Directory Id="ApplicationProgramsFolder" Name="Mistilteinn"/>
+                <Directory Id="ApplicationProgramsFolder" Name="aruto"/>
             </Directory>
             <Directory Id='$(var.PlatformProgramFilesFolder)' Name='PFiles'>
-                <Directory Id='APPLICATIONFOLDER' Name='mistilteinn'>
+                <Directory Id='APPLICATIONFOLDER' Name='aruto'>
                     <!--
                       Disabling the license sidecar file in the installer is a two step process:
 
@@ -98,16 +98,16 @@
                       2. Comment out or remove the `ComponentRef` tag with the "License" Id
                          attribute value further down in this file.
                     -->
-                    <Component Id='License' Guid='32B94A79-4B52-47CA-B561-A8DB74ADBDCD'>
+                    <Component Id='License' Guid='49E31553-7B31-4058-8E19-E1E1CE1ED765'>
                         <File Id='LicenseFile'
                             DiskId='1'
                             Source='wix\License.rtf'/>
                         <RemoveFolder Id="RemoveAPPLICATIONFOLDER" On="uninstall"/>
-                        <RegistryValue Root="HKCU" Key="Software\kurone-hinamori\Mistilteinn" Name="license_installed" Type="integer" Value="1" KeyPath="yes"/>
+                        <RegistryValue Root="HKCU" Key="Software\kurone-hinamori\aruto" Name="license_installed" Type="integer" Value="1" KeyPath="yes"/>
                     </Component>
                     
                     <Directory Id='Bin' Name='bin'>
-                        <Component Id='Path' Guid='A87125BB-303A-4702-A473-0F12E358F2D1'>
+                        <Component Id='Path' Guid='C60DD8FA-C5C4-49CB-90B9-10D857CE1F61'>
                             <Environment
                                 Id='PATH'
                                 Name='PATH'
@@ -116,23 +116,23 @@
                                 Part='last'
                                 Action='set'
                                 System='no'/>
-                            <RegistryValue Root="HKCU" Key="Software\kurone-hinamori\Mistilteinn" Name="path_installed" Type="integer" Value="1" KeyPath="yes"/>
+                            <RegistryValue Root="HKCU" Key="Software\kurone-hinamori\aruto" Name="path_installed" Type="integer" Value="1" KeyPath="yes"/>
                         </Component>
-                        <Component Id='binary0' Guid='816174A5-0210-4AE9-9F81-F09C874AC91E'>
+                        <Component Id='binary0' Guid='7E958B99-289E-4C56-A7D7-717B2E8236E9'>
                             <File
                                 Id='exe0'
-                                Name='mistilteinn.exe'
+                                Name='aruto.exe'
                                 DiskId='1'
-                                Source='$(var.CargoTargetBinDir)\mistilteinn.exe'/>
+                                Source='$(var.CargoTargetBinDir)\aruto.exe'/>
                             <Shortcut Id="ApplicationStartMenuShortcut"
                                       Directory="ApplicationProgramsFolder"
-                                      Name="Mistilteinn"
-                                      Target="[APPLICATIONFOLDER]bin\mistilteinn.exe"
+                                      Name="aruto"
+                                      Target="[APPLICATIONFOLDER]bin\aruto.exe"
                                       WorkingDirectory="APPLICATIONFOLDER"
                                       Icon="ProductICO"/>
                             <RemoveFolder Id="CleanUpShortCut" Directory="ApplicationProgramsFolder" On="uninstall"/>
                             <RemoveFolder Id="RemoveBinFolder" On="uninstall"/>
-                            <RegistryValue Root="HKCU" Key="Software\kurone-hinamori\Mistilteinn" Name="installed" Type="integer" Value="1" KeyPath="yes"/>
+                            <RegistryValue Root="HKCU" Key="Software\kurone-hinamori\aruto" Name="installed" Type="integer" Value="1" KeyPath="yes"/>
                         </Component>
                     </Directory>
                 </Directory>

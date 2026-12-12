@@ -79,7 +79,7 @@ fn ask_with_a_dialog(origin: &str, capability: Capability) -> bool {
 
     MessageDialog::new()
         .set_level(MessageLevel::Info)
-        .set_title("Mistilteinn")
+        .set_title("aruto")
         .set_description(capability.question(origin))
         .set_buttons(MessageButtons::YesNo)
         .show()

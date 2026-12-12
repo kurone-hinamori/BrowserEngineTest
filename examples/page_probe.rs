@@ -13,7 +13,7 @@
 //! Progress goes to stderr and the tree to stdout, so the tree can be piped or
 //! diffed against a previous run without the noise.
 
-use mistilteinn::layout::PaintItem;
+use aruto::layout::PaintItem;
 
 #[path = "common/mod.rs"]
 mod common;
@@ -50,9 +50,9 @@ async fn main() {
 
     print!("{}", common::dump_tree(&page, depth));
 
-    let (cx, cy) = mistilteinn::layout::content_extent(&page.layout_root);
+    let (cx, cy) = aruto::layout::content_extent(&page.layout_root);
     let display_list =
-        mistilteinn::layout::build_display_list_with_scroll(&page.layout_root, (0.0, 0.0), (w, h));
+        aruto::layout::build_display_list_with_scroll(&page.layout_root, (0.0, 0.0), (w, h));
     let (mut text, mut images, mut decorations) = (0, 0, 0);
     for entry in &display_list {
         match entry.item {

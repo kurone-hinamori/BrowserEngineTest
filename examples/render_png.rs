@@ -15,7 +15,7 @@
 //! changes under you, and then "my change did this" and "the site changed
 //! today" look the same.
 
-use mistilteinn::page::CachedImage;
+use aruto::page::CachedImage;
 
 #[path = "common/mod.rs"]
 mod common;
@@ -40,7 +40,7 @@ async fn main() {
 
     let page = common::load(source, w as f32, h as f32, with_images).await;
 
-    let display_list = mistilteinn::layout::build_display_list_with_scroll(
+    let display_list = aruto::layout::build_display_list_with_scroll(
         &page.layout_root,
         (0.0, 0.0),
         (w as f32, h as f32),
@@ -53,13 +53,13 @@ async fn main() {
         let resolved = if base.is_empty() {
             src.to_string()
         } else {
-            mistilteinn::network::resolve_url(&base, src)
+            aruto::network::resolve_url(&base, src)
         };
         page.image_cache
             .get(&resolved)
             .or_else(|| page.image_cache.get(src))
     };
-    mistilteinn::render::painter::paint_page(&display_list, &lookup, &mut buffer, w, h, (0.0, 0.0));
+    aruto::render::painter::paint_page(&display_list, &lookup, &mut buffer, w, h, (0.0, 0.0));
 
     image::save_buffer(&out, &buffer, w, h, image::ColorType::Rgba8).unwrap();
     println!("wrote {out} ({w}x{h}), {} paint items", display_list.len());

@@ -316,7 +316,7 @@ mod tests {
     #[test]
     fn geometry_is_written_and_read_back_from_disk() {
         let path =
-            std::env::temp_dir().join(format!("mistilteinn-window-{}.conf", std::process::id()));
+            std::env::temp_dir().join(format!("aruto-window-{}.conf", std::process::id()));
         let _ = std::fs::remove_file(&path);
 
         let saved = geometry(120, 90, 1440, 900);
@@ -328,7 +328,7 @@ mod tests {
 
     #[test]
     fn a_missing_file_reads_as_a_first_run() {
-        let path = std::env::temp_dir().join("mistilteinn-window-does-not-exist.conf");
+        let path = std::env::temp_dir().join("aruto-window-does-not-exist.conf");
         let _ = std::fs::remove_file(&path);
         assert_eq!(WindowGeometry::load_from(&path), WindowGeometry::default());
     }

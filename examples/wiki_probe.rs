@@ -4,8 +4,8 @@
 //! directory. Fetching once and measuring many times keeps a change's effect
 //! separate from the page changing under us.
 
-use mistilteinn::layout::LayoutNode;
-use mistilteinn::page::Page;
+use aruto::layout::LayoutNode;
+use aruto::page::Page;
 
 fn walk<'a>(node: &'a LayoutNode, out: &mut Vec<&'a LayoutNode>) {
     out.push(node);
@@ -22,8 +22,8 @@ fn describe(page: &Page, node: &LayoutNode) -> String {
     node.dom_node_id
         .and_then(|id| {
             page.arena
-                .get(mistilteinn::html::DomHandle(
-                    mistilteinn::html::NodeId::from_raw(id),
+                .get(aruto::html::DomHandle(
+                    aruto::html::NodeId::from_raw(id),
                 ))
                 .map(|n| {
                     let class = n.get_attr("class").unwrap_or("");
@@ -44,7 +44,7 @@ fn main() {
     let page = Page::new(&html, &css, 1280.0, 800.0);
     let mut nodes = Vec::new();
     walk(&page.layout_root, &mut nodes);
-    let runs = mistilteinn::layout::collect_text_nodes(&page.layout_root);
+    let runs = aruto::layout::collect_text_nodes(&page.layout_root);
 
     println!("== totals ==");
     println!("boxes {}, text runs {}", nodes.len(), runs.len());
@@ -53,7 +53,7 @@ fn main() {
         page.styles.len(),
         page.styles
             .values()
-            .filter(|s| s.display == mistilteinn::css::DisplayType::None)
+            .filter(|s| s.display == aruto::css::DisplayType::None)
             .count()
     );
 
@@ -66,7 +66,7 @@ fn main() {
             .count(),
         page.styles
             .values()
-            .filter(|s| s.list_style_type == Some(mistilteinn::css::ListStyleType::None))
+            .filter(|s| s.list_style_type == Some(aruto::css::ListStyleType::None))
             .count()
     );
 
@@ -142,8 +142,8 @@ fn main() {
             .unwrap_or("");
         let asked = node.dom_node_id.and_then(|id| {
             page.arena
-                .get(mistilteinn::html::DomHandle(
-                    mistilteinn::html::NodeId::from_raw(id),
+                .get(aruto::html::DomHandle(
+                    aruto::html::NodeId::from_raw(id),
                 ))
                 .map(|n| {
                     format!(
@@ -165,7 +165,7 @@ fn main() {
     println!("\n== sticky boxes ==");
     for node in nodes
         .iter()
-        .filter(|n| n.position == mistilteinn::css::PositionType::Sticky)
+        .filter(|n| n.position == aruto::css::PositionType::Sticky)
     {
         println!(
             "  {:6.1}x{:5.1} at {:.1},{:.1} insets={:?} {}",

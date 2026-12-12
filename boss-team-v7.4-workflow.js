@@ -1,6 +1,6 @@
 export const meta = {
   name: 'boss-team-v7.4',
-  description: 'Boss Team v7.4 workflow for Mistilteinn browser engine - focused on amazon.co.jp rendering target',
+  description: 'Boss Team v7.4 workflow for aruto browser engine - focused on amazon.co.jp rendering target',
   phases: [
     { title: 'Analysis', detail: 'Analyze current project state and amazon.co.jp rendering requirements' },
     { title: 'Planning', detail: 'Design implementation plan for amazon.co.jp rendering improvements' },
@@ -22,7 +22,7 @@ const tasks = [
 
 // 現在のプロジェクト状態を分析
 phase('Analysis')
-const projectState = await agent('Analyze the current state of Mistilteinn browser engine. Focus on how well it renders amazon.co.jp homepage including HTML structure, CSS layout, images and interactive elements. Identify key areas for improvement.', {schema: {type: 'object', properties: {status: {type: 'string'}, components: {type: 'array', items: {type: 'string'}}, issues: {type: 'array', items: {type: 'string'}}, rendering_performance: {type: 'string'}}}})
+const projectState = await agent('Analyze the current state of aruto browser engine. Focus on how well it renders amazon.co.jp homepage including HTML structure, CSS layout, images and interactive elements. Identify key areas for improvement.', {schema: {type: 'object', properties: {status: {type: 'string'}, components: {type: 'array', items: {type: 'string'}}, issues: {type: 'array', items: {type: 'string'}}, rendering_performance: {type: 'string'}}}})
 
 phase('Planning')
 const plans = await parallel(tasks.map(task => async () => {

@@ -249,7 +249,7 @@ pub fn init_dom_bindings_with_arena(context: &mut Context, arena: SharedArena) -
         )
         .property(
             js_string!("title"),
-            js_string!("Mistilteinn Browser"),
+            js_string!("aruto"),
             boa_engine::property::Attribute::all(),
         )
         .build();
@@ -284,7 +284,7 @@ pub fn init_dom_bindings_with_arena(context: &mut Context, arena: SharedArena) -
             js_string!("userAgent"),
             // From the crate's own version, so it cannot drift out of step
             // with it the way a written-out number does.
-            js_string!(concat!("Mistilteinn/", env!("CARGO_PKG_VERSION"))),
+            js_string!(concat!("aruto/", env!("CARGO_PKG_VERSION"))),
             boa_engine::property::Attribute::READONLY,
         )
         .build();

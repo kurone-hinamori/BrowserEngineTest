@@ -11,7 +11,7 @@ pub fn check_and_update() {
         let status = self_update::backends::github::Update::configure()
             .repo_owner("kurone-hinamori")
             .repo_name("BrowserEngineTest")
-            .bin_name("mistilteinn")
+            .bin_name("aruto")
             .show_download_progress(true)
             .no_confirm(true)
             .current_version(cargo_crate_version!())
@@ -26,7 +26,7 @@ pub fn check_and_update() {
             if status.updated() {
                 info!("Successfully updated to {}", status.version());
                 let ans = rfd::MessageDialog::new()
-                    .set_title("Mistilteinn Update")
+                    .set_title("aruto Update")
                     .set_description(&format!("新しいバージョン ({}) へのアップデートが完了しました。\n今すぐ再起動しますか？", status.version()))
                     .set_buttons(rfd::MessageButtons::YesNo)
                     .show();
