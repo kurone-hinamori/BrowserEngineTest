@@ -4496,7 +4496,7 @@ impl ApplicationHandler for MistilteinnApp {
             let geometry = self.window_geometry.clone();
 
             let mut window_attributes = WindowAttributes::default()
-                .with_title(format!("Mistilteinn v{}", env!("CARGO_PKG_VERSION")))
+                .with_title(format!("aruto v{}", env!("CARGO_PKG_VERSION")))
                 .with_inner_size(winit::dpi::PhysicalSize::new(
                     geometry.size.0,
                     geometry.size.1,

@@ -25,7 +25,7 @@ mod tests {
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
-    log::info!("Mistilteinn starting...");
+    log::info!("aruto starting...");
 
     // 起動時に別スレッドでアップデートチェックを開始
     std::thread::spawn(update::check_and_update);

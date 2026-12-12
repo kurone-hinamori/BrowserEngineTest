@@ -60,7 +60,7 @@
 
     <Product
         Id='*'
-        Name='mistilteinn'
+        Name='aruto'
         UpgradeCode='C44C3709-882C-43C0-A5C2-B5EA76211941'
         Manufacturer='kurone-hinamori'
         Language='1033'
@@ -83,14 +83,14 @@
             DowngradeErrorMessage='A newer version of [ProductName] is already installed. Setup will now exit.'/>
 
         <Media Id='1' Cabinet='media1.cab' EmbedCab='yes' DiskPrompt='CD-ROM #1'/>
-        <Property Id='DiskPrompt' Value='mistilteinn Installation'/>
+        <Property Id='DiskPrompt' Value='aruto Installation'/>
 
         <Directory Id='TARGETDIR' Name='SourceDir'>
             <Directory Id="ProgramMenuFolder">
-                <Directory Id="ApplicationProgramsFolder" Name="Mistilteinn"/>
+                <Directory Id="ApplicationProgramsFolder" Name="aruto"/>
             </Directory>
             <Directory Id='$(var.PlatformProgramFilesFolder)' Name='PFiles'>
-                <Directory Id='APPLICATIONFOLDER' Name='mistilteinn'>
+                <Directory Id='APPLICATIONFOLDER' Name='aruto'>
                     <!--
                       Disabling the license sidecar file in the installer is a two step process:
 
@@ -121,13 +121,13 @@
                         <Component Id='binary0' Guid='816174A5-0210-4AE9-9F81-F09C874AC91E'>
                             <File
                                 Id='exe0'
-                                Name='mistilteinn.exe'
+                                Name='aruto.exe'
                                 DiskId='1'
-                                Source='$(var.CargoTargetBinDir)\mistilteinn.exe'/>
+                                Source='$(var.CargoTargetBinDir)\aruto.exe'/>
                             <Shortcut Id="ApplicationStartMenuShortcut"
                                       Directory="ApplicationProgramsFolder"
-                                      Name="Mistilteinn"
-                                      Target="[APPLICATIONFOLDER]bin\mistilteinn.exe"
+                                      Name="aruto"
+                                      Target="[APPLICATIONFOLDER]bin\aruto.exe"
                                       WorkingDirectory="APPLICATIONFOLDER"
                                       Icon="ProductICO"/>
                             <RemoveFolder Id="CleanUpShortCut" Directory="ApplicationProgramsFolder" On="uninstall"/>

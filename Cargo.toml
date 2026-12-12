@@ -5,14 +5,14 @@ edition = "2024"
 authors = ["kurone-hinamori"]
 license = "MIT"
 repository = "https://github.com/kurone-hinamori/BrowserEngineTest"
-default-run = "mistilteinn"
+default-run = "aruto"
 
 [lib]
 name = "mistilteinn"
 path = "src/lib.rs"
 
 [[bin]]
-name = "mistilteinn"
+name = "aruto"
 path = "src/main.rs"
 
 [dependencies]
