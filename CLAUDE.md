@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working in this
 
 ## Project Overview
 
-**Mistilteinn** is a lightweight desktop browser application built as a pure Rust Cargo project. It does **not** use Tauri, WebView, or any system web rendering backend. Instead, it implements its **own HTML parser, CSS parser, layout engine, and renderer** — rendering web content from scratch.
+**aruto**（旧名 Mistilteinn）is a lightweight desktop browser application built as a pure Rust Cargo project. It does **not** use Tauri, WebView, or any system web rendering backend. Instead, it implements its **own HTML parser, CSS parser, layout engine, and renderer** — rendering web content from scratch.
 
 ### Design Goals
 - Minimal memory footprint

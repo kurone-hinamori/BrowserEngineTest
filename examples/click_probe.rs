@@ -10,13 +10,13 @@
 //! script ran and called `preventDefault`, and which of the link, the control
 //! or the form the browser would then have followed. This prints all three.
 
-use mistilteinn::html::{DomHandle, NodeId};
+use aruto::html::{DomHandle, NodeId};
 
 #[path = "common/mod.rs"]
 mod common;
 
 /// How an element reads in the output: `tag#id.class`.
-fn describe(page: &mistilteinn::page::Page, id: u32) -> String {
+fn describe(page: &aruto::page::Page, id: u32) -> String {
     let Some(node) = page.arena.get(DomHandle(NodeId::from_raw(id))) else {
         return format!("?{id}");
     };
@@ -39,7 +39,7 @@ fn describe(page: &mistilteinn::page::Page, id: u32) -> String {
 }
 
 /// The box that carries this dom id, if the page laid one out.
-fn rect_of(node: &mistilteinn::layout::LayoutNode, want: u32) -> Option<mistilteinn::layout::Rect> {
+fn rect_of(node: &aruto::layout::LayoutNode, want: u32) -> Option<aruto::layout::Rect> {
     if node.dom_node_id == Some(want) && node.rect.width > 0.0 && node.rect.height > 0.0 {
         return Some(node.rect);
     }
@@ -134,7 +134,7 @@ async fn main() {
     };
 
     println!("\nclicking at ({x:.0}, {y:.0})");
-    let path = mistilteinn::layout::hit_test_dom_path(&page.layout_root, x, y);
+    let path = aruto::layout::hit_test_dom_path(&page.layout_root, x, y);
     if path.is_empty() {
         println!("the hit test landed on nothing at all");
         return;
@@ -155,13 +155,13 @@ async fn main() {
     let submitter = path
         .iter()
         .rev()
-        .find(|&&id| mistilteinn::html::form::is_submit_control(&page.arena, id));
+        .find(|&&id| aruto::html::form::is_submit_control(&page.arena, id));
     match submitter {
         Some(&id) => {
             println!("submit control on the path: {}", describe(&page, id));
-            match mistilteinn::html::form::enclosing_form(&page.arena, id) {
+            match aruto::html::form::enclosing_form(&page.arena, id) {
                 Some(form) => {
-                    let submission = mistilteinn::html::form::build_submission(
+                    let submission = aruto::html::form::build_submission(
                         &page.arena,
                         form,
                         Some(id),

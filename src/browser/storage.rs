@@ -408,7 +408,7 @@ mod tests {
     #[test]
     fn a_page_with_no_origin_gets_its_own_bucket() {
         assert_eq!(storage_origin(""), "opaque");
-        assert_eq!(storage_origin("mistilteinn://bookmarks"), "opaque");
+        assert_eq!(storage_origin("aruto://bookmarks"), "opaque");
     }
 
     #[test]
@@ -421,7 +421,7 @@ mod tests {
     /// A store written to a temporary file and read back.
     fn round_trip(write: impl FnOnce(&mut LocalStorageStore)) -> LocalStorageStore {
         let path = std::env::temp_dir().join(format!(
-            "mistilteinn-storage-test-{}.tsv",
+            "aruto-storage-test-{}.tsv",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()

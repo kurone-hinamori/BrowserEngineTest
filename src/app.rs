@@ -74,22 +74,22 @@ const TOAST_HEIGHT: f32 = 68.0;
 const TOAST_GAP: f32 = 8.0;
 
 /// The internal page listing saved bookmarks.
-const BOOKMARKS_URL: &str = "mistilteinn://bookmarks";
+const BOOKMARKS_URL: &str = "aruto://bookmarks";
 
 /// The internal page listing which sites have cookies stored.
-const COOKIES_URL: &str = "mistilteinn://cookies";
+const COOKIES_URL: &str = "aruto://cookies";
 
 /// The internal URL that throws every cookie away.
 ///
 /// A separate URL rather than a button on the listing, because there is no
 /// scripting behind an internal page: a link is what the page has to work with.
-const CLEAR_COOKIES_URL: &str = "mistilteinn://cookies?clear";
+const CLEAR_COOKIES_URL: &str = "aruto://cookies?clear";
 
 /// The internal URL that grants a certificate exception and retries.
 ///
 /// Reachable only from the warning page's own link, so an exception is always
 /// the answer to a warning the user has just read.
-const PROCEED_INSECURE_URL: &str = "mistilteinn://proceed-insecure?url=";
+const PROCEED_INSECURE_URL: &str = "aruto://proceed-insecure?url=";
 
 /// The interstitial shown when a server's certificate cannot be verified.
 ///
@@ -244,7 +244,7 @@ fn address_bar_geometry(win_w: u32) -> (crate::layout::Rect, crate::layout::Rect
 }
 
 /// Main application struct implementing winit's ApplicationHandler trait.
-pub struct MistilteinnApp {
+pub struct ArutoApp {
     renderer: Option<Renderer>,
     pub start_url: Option<String>,
     tab_manager: crate::browser::tab::TabManager,
@@ -452,7 +452,7 @@ fn append_frame_display_lists(
     out: &mut Vec<crate::layout::DisplayItem>,
     depth: usize,
 ) {
-    if depth >= MistilteinnApp::MAX_FRAME_DEPTH {
+    if depth >= ArutoApp::MAX_FRAME_DEPTH {
         return;
     }
     for frame in page.frame_boxes() {
@@ -566,7 +566,7 @@ impl ScrollbarMetrics {
     }
 }
 
-impl MistilteinnApp {
+impl ArutoApp {
     /// A browser with no window yet, no tabs and nothing loaded.
     ///
     /// The state lives in one place rather than in every construction site, so
@@ -741,7 +741,7 @@ fn cursor_icon_for(cursor: crate::css::Cursor) -> CursorIcon {
     }
 }
 
-impl MistilteinnApp {
+impl ArutoApp {
     /// Build chrome UI rectangles (tab bar background + per-tab buttons + address bar).
     fn build_chrome_rects(
         &self,
@@ -2999,7 +2999,7 @@ fn form_submission_for(
     })
 }
 
-impl MistilteinnApp {
+impl ArutoApp {
     /// Pushes rectangle(s) for a single tab button into the rects/colors vectors.
     fn push_tab_button_rects(
         rects: &mut Vec<RectClip>,
@@ -4458,7 +4458,7 @@ impl MistilteinnApp {
     }
 }
 
-impl ApplicationHandler for MistilteinnApp {
+impl ApplicationHandler for ArutoApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.renderer.is_none() {
             // Initialize tab manager and create the first tab
@@ -4553,7 +4553,7 @@ impl ApplicationHandler for MistilteinnApp {
             if self.renderer.is_some() {
                 if let Some(url) = self.start_url.take() {
                     self.load_url(&url);
-                    log::info!("Loaded startup URL from MISTILTEIN_URL: {}", url);
+                    log::info!("Loaded startup URL from ARUTO_URL: {}", url);
                 } else {
                     self.load_page(
                         r#"<html><body>
@@ -5703,7 +5703,7 @@ impl ApplicationHandler for MistilteinnApp {
 /// Application entry point.
 pub fn run(start_url: Option<String>) {
     let event_loop = EventLoop::new().expect("Failed to create event loop");
-    let mut app = MistilteinnApp::new(start_url);
+    let mut app = ArutoApp::new(start_url);
     event_loop.run_app(&mut app).expect("Event loop failed");
 }
 
@@ -5822,7 +5822,7 @@ mod tests {
     fn frames_stop_being_followed_at_the_depth_limit() {
         let page = page_with_a_frame();
         let mut list = Vec::new();
-        append_frame_display_lists(&page, &mut list, MistilteinnApp::MAX_FRAME_DEPTH);
+        append_frame_display_lists(&page, &mut list, ArutoApp::MAX_FRAME_DEPTH);
         assert!(
             list.is_empty(),
             "a page that frames itself must not be followed forever"
@@ -5831,7 +5831,7 @@ mod tests {
 
     /// An app showing a page with a draggable source and a drop target that
     /// cancels `dragover`, as a real drop target must.
-    fn app_with_a_drag_page() -> MistilteinnApp {
+    fn app_with_a_drag_page() -> ArutoApp {
         let page = crate::page::Page::new(
             "<html><body>
                 <div id='src' draggable='true'>drag me</div>
@@ -5859,7 +5859,7 @@ mod tests {
     }
 
     /// A window position inside the laid-out box of `id`.
-    fn window_point_in(app: &MistilteinnApp, id: &str) -> (f32, f32) {
+    fn window_point_in(app: &ArutoApp, id: &str) -> (f32, f32) {
         let page = app
             .tab_manager
             .get_active_tab_page()
@@ -5873,7 +5873,7 @@ mod tests {
         )
     }
 
-    fn attribute(app: &MistilteinnApp, id: &str, name: &str) -> Option<String> {
+    fn attribute(app: &ArutoApp, id: &str, name: &str) -> Option<String> {
         let page = app.tab_manager.get_active_tab_page()?;
         let node = page.arena.find_by_id(id)?;
         page.arena.get_attribute(node, name)
@@ -6033,12 +6033,12 @@ mod tests {
 
     /// An app with one active tab showing `page`.
     ///
-    /// The bookmark store is replaced with an in-memory one. `MistilteinnApp::new`
+    /// The bookmark store is replaced with an in-memory one. `ArutoApp::new`
     /// loads the user's real file, and a test that saved into it would both
     /// scribble on their data and depend on what was already there — a test
     /// that toggles a URL the user has saved would silently delete it.
-    fn app_with_page(page: crate::page::Page) -> MistilteinnApp {
-        let mut app = MistilteinnApp::new(None);
+    fn app_with_page(page: crate::page::Page) -> ArutoApp {
+        let mut app = ArutoApp::new(None);
         app.bookmarks = crate::browser::bookmarks::BookmarkStore::default();
         let tab_id = app.tab_manager.create_tab();
         app.tab_manager.activate_tab(tab_id);
@@ -6050,8 +6050,8 @@ mod tests {
     ///
     /// The middle pane is the window minus the tab bar and the bookmark pane,
     /// so a test that hard-codes a width goes stale the moment either changes.
-    fn app_with_html(html: &str, css: &str) -> MistilteinnApp {
-        let mut probe = MistilteinnApp::new(None);
+    fn app_with_html(html: &str, css: &str) -> ArutoApp {
+        let mut probe = ArutoApp::new(None);
         probe.bookmarks = crate::browser::bookmarks::BookmarkStore::default();
         let (win_w, win_h) = TEST_WINDOW;
         let page = crate::page::Page::new(
@@ -6065,7 +6065,7 @@ mod tests {
 
     /// The middle pane of a 1280x800 window with the bookmark pane open.
     fn content_area() -> crate::layout::Rect {
-        let app = MistilteinnApp::new(None);
+        let app = ArutoApp::new(None);
         let (win_w, win_h) = TEST_WINDOW;
         crate::layout::Rect::new(
             TAB_BAR_WIDTH as f32,
@@ -6142,7 +6142,7 @@ mod tests {
 
     #[test]
     fn closing_the_bookmark_pane_gives_the_page_the_width_back() {
-        let mut app = MistilteinnApp::new(None);
+        let mut app = ArutoApp::new(None);
         app.bookmark_pane_open = false;
         let (win_w, win_h) = TEST_WINDOW;
         let area = crate::layout::Rect::new(
@@ -6159,7 +6159,7 @@ mod tests {
 
     #[test]
     fn test_scrollbar_metrics_no_page() {
-        let app = MistilteinnApp::new(None);
+        let app = ArutoApp::new(None);
 
         assert!(
             app.scrollbar_metrics(Axis::Vertical, 1280, 800).is_none(),
@@ -6352,7 +6352,7 @@ mod tests {
     }
 
     /// An app with the given pages saved, showing the bookmark pane.
-    fn app_with_bookmarks(saved: &[(&str, &str)]) -> MistilteinnApp {
+    fn app_with_bookmarks(saved: &[(&str, &str)]) -> ArutoApp {
         let mut app = app_with_html("<html><body></body></html>", "");
         for (url, title) in saved {
             app.bookmarks.toggle(url, title);
@@ -6575,7 +6575,7 @@ mod tests {
 
     #[test]
     fn the_bookmark_star_is_hit_at_the_right_end_of_the_address_bar() {
-        let app = MistilteinnApp::new(None);
+        let app = ArutoApp::new(None);
         let (address, star) = address_bar_geometry(1280);
 
         assert_eq!(

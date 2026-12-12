@@ -289,7 +289,7 @@ mod tests {
 
     impl TempDir {
         fn new(name: &str) -> Self {
-            let path = std::env::temp_dir().join(format!("mistilteinn-cookie-{name}"));
+            let path = std::env::temp_dir().join(format!("aruto-cookie-{name}"));
             let _ = std::fs::remove_dir_all(&path);
             std::fs::create_dir_all(&path).expect("a scratch directory");
             Self(path)

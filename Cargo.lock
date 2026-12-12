@@ -213,6 +213,43 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7c02d123df017efcdfbd739ef81735b36c5ba83ec3c59c80a9d7ecc718f92e50"
 
 [[package]]
+name = "aruto"
+version = "0.3.0"
+dependencies = [
+ "arboard",
+ "boa_engine",
+ "boa_gc",
+ "bytemuck",
+ "cookie",
+ "cookie_store",
+ "cssparser 0.34.0",
+ "cssparser-color",
+ "encoding_rs",
+ "env_logger",
+ "flate2",
+ "fontdb 0.23.0",
+ "futures",
+ "hashbrown 0.15.5",
+ "html5ever",
+ "image",
+ "log",
+ "markup5ever",
+ "parley",
+ "reqwest",
+ "resvg",
+ "rfd",
+ "rustc-hash 2.1.2",
+ "self_update",
+ "smallvec",
+ "swash",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-tungstenite",
+ "wgpu",
+ "winit",
+]
+
+[[package]]
 name = "as-raw-xcb-connection"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2945,43 +2982,6 @@ dependencies = [
  "libc",
  "wasi",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "mistilteinn"
-version = "0.3.0"
-dependencies = [
- "arboard",
- "boa_engine",
- "boa_gc",
- "bytemuck",
- "cookie",
- "cookie_store",
- "cssparser 0.34.0",
- "cssparser-color",
- "encoding_rs",
- "env_logger",
- "flate2",
- "fontdb 0.23.0",
- "futures",
- "hashbrown 0.15.5",
- "html5ever",
- "image",
- "log",
- "markup5ever",
- "parley",
- "reqwest",
- "resvg",
- "rfd",
- "rustc-hash 2.1.2",
- "self_update",
- "smallvec",
- "swash",
- "thiserror 2.0.18",
- "tokio",
- "tokio-tungstenite",
- "wgpu",
- "winit",
 ]
 
 [[package]]

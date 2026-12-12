@@ -17,13 +17,13 @@ async fn main() {
     };
     let context: usize = args.get(2).and_then(|a| a.parse().ok()).unwrap_or(160);
 
-    let fetched = mistilteinn::network::fetch(url).await.expect("fetch");
-    let csp = mistilteinn::network::security::Csp::parse(&fetched.csp);
+    let fetched = aruto::network::fetch(url).await.expect("fetch");
+    let csp = aruto::network::security::Csp::parse(&fetched.csp);
     let sources =
-        mistilteinn::network::fetch_style_sources(&fetched.final_url, &fetched.content, &csp)
+        aruto::network::fetch_style_sources(&fetched.final_url, &fetched.content, &csp)
             .await
             .unwrap_or_default();
-    let css = mistilteinn::network::merge_style_sources(&sources);
+    let css = aruto::network::merge_style_sources(&sources);
     eprintln!("{} sheets, {} bytes of CSS", sources.len(), css.len());
 
     let mut found = 0;

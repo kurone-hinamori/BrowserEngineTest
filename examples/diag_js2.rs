@@ -34,7 +34,7 @@ fn run(html_path: String, want: usize) {
     let html = std::fs::read_to_string(&html_path).expect("reading page.html");
     eprintln!("parsed {} bytes of HTML from disk", html.len());
 
-    let arena = mistilteinn::html::parse_html(&html);
+    let arena = aruto::html::parse_html(&html);
     eprintln!("{} arena nodes", arena.len());
 
     let scripts = arena.extract_scripts_with_nonce();
@@ -47,21 +47,21 @@ fn run(html_path: String, want: usize) {
     );
 
     let arena = Rc::new(arena);
-    let mut js = mistilteinn::js::init_js_engine_with_arena(arena.clone());
-    let _canvases: mistilteinn::js::canvas::SharedCanvases = Default::default();
-    mistilteinn::js::canvas::set_active_canvases(Some(_canvases.clone()));
-    mistilteinn::js::storage::set_active_storage(Some(
-        mistilteinn::browser::storage::PageStorage::default(),
+    let mut js = aruto::js::init_js_engine_with_arena(arena.clone());
+    let _canvases: aruto::js::canvas::SharedCanvases = Default::default();
+    aruto::js::canvas::set_active_canvases(Some(_canvases.clone()));
+    aruto::js::storage::set_active_storage(Some(
+        aruto::browser::storage::PageStorage::default(),
     ));
 
     eprintln!("evaluating script {want}...");
-    mistilteinn::js::execute_script(&mut js, script);
+    aruto::js::execute_script(&mut js, script);
     eprintln!("script {want} done");
 
     // And the rest, one at a time, so the first heavy script is named too.
     for (i, (script, _)) in scripts.iter().enumerate().skip(want + 1) {
         eprintln!("evaluating script {i} ({} bytes)...", script.len());
-        mistilteinn::js::execute_script(&mut js, script);
+        aruto::js::execute_script(&mut js, script);
     }
     eprintln!("all scripts done");
 }

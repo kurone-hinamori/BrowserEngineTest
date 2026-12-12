@@ -2,8 +2,8 @@
 //! the main thread, and does a spawned thread with a bigger stack survive it?
 
 fn eval_one() {
-    let mut ctx = mistilteinn::js::init_js_engine();
-    mistilteinn::js::execute_script(&mut ctx, "var aPageStart = (new Date()).getTime();");
+    let mut ctx = aruto::js::init_js_engine();
+    aruto::js::execute_script(&mut ctx, "var aPageStart = (new Date()).getTime();");
 }
 
 fn main() {

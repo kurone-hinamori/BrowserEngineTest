@@ -31,7 +31,7 @@ jobs:
         run: cargo install cargo-wix
 
       - name: Build MSI installer
-        run: cargo wix --no-build -p mistilteinn
+        run: cargo wix --no-build -p aruto
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2

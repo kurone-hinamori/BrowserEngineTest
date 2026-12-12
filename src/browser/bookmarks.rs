@@ -180,7 +180,7 @@ impl BookmarkStore {
         rows
     }
 
-    /// The bookmark list as a page, for the internal `mistilteinn://bookmarks`
+    /// The bookmark list as a page, for the internal `aruto://bookmarks`
     /// URL. Built as HTML so the engine renders it like any other document.
     pub fn to_html(&self) -> String {
         let mut body = String::new();
@@ -393,7 +393,7 @@ mod tests {
         // The browser's own pages can be bookmarked and have no host to file
         // them under; dropping them from the tree would lose them silently.
         let mut store = store();
-        store.toggle("mistilteinn://bookmarks", "ブックマーク");
+        store.toggle("aruto://bookmarks", "ブックマーク");
 
         let rows = store.tree_rows(&Default::default());
         assert_eq!(rows.len(), 2);
@@ -421,7 +421,7 @@ mod tests {
     #[test]
     fn bookmarks_are_written_and_read_back_from_disk() {
         let path =
-            std::env::temp_dir().join(format!("mistilteinn-bookmarks-{}.tsv", std::process::id()));
+            std::env::temp_dir().join(format!("aruto-bookmarks-{}.tsv", std::process::id()));
         let _ = std::fs::remove_file(&path);
 
         let mut store = BookmarkStore::load_from(&path);

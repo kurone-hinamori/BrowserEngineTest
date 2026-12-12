@@ -25,18 +25,18 @@ async fn main() {
             .to_string()
     });
 
-    let fetched = mistilteinn::network::fetch(&url)
+    let fetched = aruto::network::fetch(&url)
         .await
         .unwrap_or_else(|e| panic!("fetching {url}: {e}"));
     let mut policies = fetched.csp.clone();
-    policies.extend(mistilteinn::network::security::meta_csp(&fetched.content));
-    let csp = mistilteinn::network::security::Csp::parse(&policies);
+    policies.extend(aruto::network::security::meta_csp(&fetched.content));
+    let csp = aruto::network::security::Csp::parse(&policies);
 
     let sources =
-        mistilteinn::network::fetch_style_sources(&fetched.final_url, &fetched.content, &csp)
+        aruto::network::fetch_style_sources(&fetched.final_url, &fetched.content, &csp)
             .await
             .unwrap_or_default();
-    let css = mistilteinn::network::merge_style_sources(&sources);
+    let css = aruto::network::merge_style_sources(&sources);
 
     std::fs::write(format!("{dir}/wiki.html"), &fetched.content).unwrap();
     std::fs::write(format!("{dir}/wiki.css"), &css).unwrap();

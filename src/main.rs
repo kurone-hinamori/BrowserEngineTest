@@ -18,7 +18,7 @@ mod update;
 mod tests {
     #[test]
     fn engine_smoke_test() {
-        assert!(true, "Mistilteinn engine test suite initialized");
+        assert!(true, "aruto engine test suite initialized");
     }
 }
 
@@ -30,6 +30,6 @@ fn main() {
     // 起動時に別スレッドでアップデートチェックを開始
     std::thread::spawn(update::check_and_update);
 
-    let start_url = std::env::var("MISTILTEIN_URL").ok();
+    let start_url = std::env::var("ARUTO_URL").ok();
     app::run(start_url);
 }

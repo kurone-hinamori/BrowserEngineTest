@@ -17,8 +17,8 @@
 //! Nothing here types a password or confirms an order. Those are the user's to
 //! do in their own browser.
 
-use mistilteinn::html::form::{FormMethod, build_submission, form_data};
-use mistilteinn::html::{DomArena, DomHandle, NodeId};
+use aruto::html::form::{FormMethod, build_submission, form_data};
+use aruto::html::{DomArena, DomHandle, NodeId};
 
 #[path = "common/mod.rs"]
 mod common;
@@ -144,10 +144,10 @@ async fn main() {
         submission.method, submission.url
     );
     let result = match submission.method {
-        FormMethod::Get => mistilteinn::network::fetch(&submission.url).await,
+        FormMethod::Get => aruto::network::fetch(&submission.url).await,
         FormMethod::Post => {
             println!("body: {} bytes", submission.body.len());
-            mistilteinn::network::post_form(&submission.url, &submission.body, &page.page_url).await
+            aruto::network::post_form(&submission.url, &submission.body, &page.page_url).await
         }
     };
 
@@ -159,7 +159,7 @@ async fn main() {
                 response.encoding,
                 response.final_url
             );
-            let title = mistilteinn::html::parse_html(&response.content)
+            let title = aruto::html::parse_html(&response.content)
                 .extract_title()
                 .unwrap_or_default();
             println!("title: {title:?}");

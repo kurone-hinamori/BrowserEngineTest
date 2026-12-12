@@ -7,7 +7,7 @@
 //!
 //! A position can be supplied instead: browsers let a developer set one, and a
 //! reader who wants a site to work can say where they are without giving the
-//! browser a way to find out on its own. `MISTILTEIN_GEOLOCATION="35.68,139.77"`
+//! browser a way to find out on its own. `ARUTO_GEOLOCATION="35.68,139.77"`
 //! does that.
 
 use std::cell::RefCell;
@@ -82,7 +82,7 @@ pub fn current_position() -> Result<Position, PositionError> {
     }
     let from_environment = READ_ENVIRONMENT.with(|read| *read.borrow());
     if from_environment
-        && let Ok(text) = std::env::var("MISTILTEIN_GEOLOCATION")
+        && let Ok(text) = std::env::var("ARUTO_GEOLOCATION")
         && let Some(position) = parse_position(&text)
     {
         return Ok(position);

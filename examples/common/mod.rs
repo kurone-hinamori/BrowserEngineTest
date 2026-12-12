@@ -9,8 +9,8 @@
 #![allow(dead_code)]
 
 use futures::StreamExt;
-use mistilteinn::layout::{LayoutNode, Rect};
-use mistilteinn::page::{CachedImage, Page};
+use aruto::layout::{LayoutNode, Rect};
+use aruto::page::{CachedImage, Page};
 
 /// The window these examples pretend to be, unless told otherwise.
 pub const DEFAULT_VIEWPORT: (u32, u32) = (1565, 1140);
@@ -22,14 +22,14 @@ pub const DEFAULT_VIEWPORT: (u32, u32) = (1565, 1140);
 /// URI, gets rasterised.
 pub async fn fetch_images(requests: Vec<(String, f32, f32)>) -> Vec<(String, CachedImage)> {
     futures::stream::iter(requests.into_iter().map(|(src, req_w, req_h)| async move {
-        let bytes = mistilteinn::network::fetch_image(&src).await.ok()?;
+        let bytes = aruto::network::fetch_image(&src).await.ok()?;
         if let Ok(img) = image::load_from_memory(&bytes) {
             let rgba = img.to_rgba8();
             let (w, h) = rgba.dimensions();
             return Some((src, rgba.into_raw(), w, h));
         }
         let svg = std::str::from_utf8(&bytes).ok()?;
-        let (rgba, w, h) = mistilteinn::render::render_svg_to_rgba(svg, req_w, req_h)?;
+        let (rgba, w, h) = aruto::render::render_svg_to_rgba(svg, req_w, req_h)?;
         Some((src, rgba, w, h))
     }))
     .buffer_unordered(8)
@@ -82,23 +82,23 @@ pub async fn load(source: &str, width: f32, height: f32, with_images: bool) -> P
 }
 
 async fn load_url(url: &str, width: f32, height: f32) -> Page {
-    let fetched = mistilteinn::network::fetch(url)
+    let fetched = aruto::network::fetch(url)
         .await
         .unwrap_or_else(|e| panic!("fetching {url}: {e:?}"));
     let final_url = fetched.final_url.clone();
     eprintln!("{final_url} — {} bytes of HTML", fetched.content.len());
 
     let mut policies = fetched.csp.clone();
-    policies.extend(mistilteinn::network::security::meta_csp(&fetched.content));
-    let csp = mistilteinn::network::security::Csp::parse(&policies);
+    policies.extend(aruto::network::security::meta_csp(&fetched.content));
+    let csp = aruto::network::security::Csp::parse(&policies);
 
     // The sheets are kept apart as well as merged, so a `<link>` whose `media`
     // script rewrites can still be re-scoped — which is how the account bar on
     // google.com appears at all.
-    let sources = mistilteinn::network::fetch_style_sources(&final_url, &fetched.content, &csp)
+    let sources = aruto::network::fetch_style_sources(&final_url, &fetched.content, &csp)
         .await
         .unwrap_or_default();
-    let css = mistilteinn::network::merge_style_sources(&sources);
+    let css = aruto::network::merge_style_sources(&sources);
     eprintln!("{} sheets, {} bytes of CSS", sources.len(), css.len());
 
     let mut page = Page::new_with_csp(&fetched.content, &css, width, height, &csp);

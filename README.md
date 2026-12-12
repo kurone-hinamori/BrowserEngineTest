@@ -7,9 +7,11 @@ WebView は使っていません。
 Chromium ベースのブラウザへ方針転換したため、独自エンジンの成果をこのリポジトリに保存しています。
 
 2026年12月に、ユーザーに見える名称（ウィンドウタイトル・実行ファイル・インストーラー）を
-`aruto` に改めました。内部の名称は互換性のため `mistilteinn` のままです:
-クレート名、内部 URL スキーム (`mistilteinn://`)、環境変数 `MISTILTEIN_URL`、
-プロファイルディレクトリ (`%APPDATA%\Mistilteinn`)。
+`aruto` に改めた後、内部名称も全面的に `aruto` へ改称しました:
+クレート名、内部 URL スキーム (`aruto://`)、環境変数 `ARUTO_URL` / `ARUTO_GEOLOCATION`、
+プロファイルディレクトリ (`%APPDATA%\aruto`)、インストーラーのレジストリキー。
+インストーラーは新しい UpgradeCode を使うため、旧 Mistilteinn のインストールを
+置き換え・削除しません。
 
 - 保存時点の最終状態: タグ `engine-final`
 - マージしなかった古い試作: `archive/*` ブランチ

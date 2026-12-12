@@ -1,5 +1,5 @@
 [package]
-name = "mistilteinn"
+name = "aruto"
 version = "0.3.0"
 edition = "2024"
 authors = ["kurone-hinamori"]
@@ -8,7 +8,7 @@ repository = "https://github.com/kurone-hinamori/BrowserEngineTest"
 default-run = "aruto"
 
 [lib]
-name = "mistilteinn"
+name = "aruto"
 path = "src/lib.rs"
 
 [[bin]]
