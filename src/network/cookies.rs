@@ -112,6 +112,26 @@ impl CookieJar {
         }
     }
 
+    /// The cookies a page sees through `document.cookie`, as the
+    /// `name=value; ...` string it is read as.
+    ///
+    /// The same rules the request header uses — domain and path matching,
+    /// `Secure` over plaintext, and expiry — with `HttpOnly` taken out, since
+    /// those cookies are script's to neither read nor write.
+    pub fn document_cookie(&self, url: &Url) -> String {
+        let Ok(store) = self.store.read() else {
+            return String::new();
+        };
+        store
+            .matches(url)
+            .iter()
+            .filter(|cookie| !cookie.http_only().unwrap_or(false))
+            .map(|cookie| cookie.name_value())
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+
     /// How many unexpired cookies the jar is holding.
     pub fn len(&self) -> usize {
         self.store
@@ -310,6 +330,24 @@ mod tests {
         assert_eq!(sent(&jar, "https://example.com/account"), "session=abc");
         // A different site is a different jar as far as the site can tell.
         assert_eq!(sent(&jar, "https://other.example.org/"), "");
+    }
+
+    #[test]
+    fn document_cookie_shows_the_cookies_a_page_may_read() {
+        let jar = CookieJar::default();
+        set(&jar, "visible=1; Path=/", "https://example.com/");
+        set(&jar, "secret=2; Path=/; HttpOnly", "https://example.com/");
+
+        // HttpOnly is the site's to set and script's not to see.
+        assert_eq!(jar.document_cookie(&url("https://example.com/")), "visible=1");
+        // The same scoping rules apply as for the request header.
+        assert_eq!(jar.document_cookie(&url("https://other.example.org/")), "");
+    }
+
+    #[test]
+    fn document_cookie_of_an_empty_jar_is_empty() {
+        let jar = CookieJar::default();
+        assert_eq!(jar.document_cookie(&url("https://example.com/")), "");
     }
 
     #[test]

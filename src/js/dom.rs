@@ -12,6 +12,15 @@ pub type SharedArena = Rc<crate::html::DomArena>;
 
 thread_local! {
     static ACTIVE_ARENA: RefCell<Option<SharedArena>> = const { RefCell::new(None) };
+    /// The URL of the document scripts are currently running under.
+    ///
+    /// `document.cookie` needs it to know whose cookies to show and write.
+    static PAGE_URL: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
+/// Tell the bindings which document is running.
+pub fn set_page_url(url: &str) {
+    PAGE_URL.with(|page| *page.borrow_mut() = url.to_string());
 }
 
 /// The listener target used for `window` and `document`.
@@ -246,6 +255,40 @@ pub fn init_dom_bindings_with_arena(context: &mut Context, arena: SharedArena) -
             }),
             js_string!("__elementById"),
             1,
+        )
+        .accessor(
+            js_string!("cookie"),
+            Some(
+                NativeFunction::from_fn_ptr(|_this, _args, _ctx| {
+                    // An empty or internal page has no site whose cookies to
+                    // show, and an unparseable URL is the same thing.
+                    let page_url = PAGE_URL.with(|page| page.borrow().clone());
+                    let Ok(url) = reqwest::Url::parse(&page_url) else {
+                        return Ok(JsValue::from(js_string!("")));
+                    };
+                    Ok(JsValue::from(js_string!(
+                        crate::network::cookie_jar().document_cookie(&url)
+                    )))
+                })
+                .to_js_function(&realm),
+            ),
+            Some(
+                NativeFunction::from_fn_ptr(|_this, args, _ctx| {
+                    let text = args.first().map(js_value_to_clean_string).unwrap_or_default();
+                    let page_url = PAGE_URL.with(|page| page.borrow().clone());
+                    let Ok(url) = reqwest::Url::parse(&page_url) else {
+                        return Ok(JsValue::undefined());
+                    };
+                    // The jar applies the RFC 6265 rules at insertion, so a
+                    // page can only write cookies for its own site; the
+                    // attributes it puts in the string are honoured as asked.
+                    crate::network::cookie_jar().add_cookie_str(&text, &url);
+                    crate::network::save_cookies();
+                    Ok(JsValue::undefined())
+                })
+                .to_js_function(&realm),
+            ),
+            boa_engine::property::Attribute::all(),
         )
         .property(
             js_string!("title"),

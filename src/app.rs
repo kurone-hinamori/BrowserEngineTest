@@ -298,6 +298,11 @@ pub struct ArutoApp {
     drag: crate::browser::dragdrop::DragState,
     /// The WebSocket connections the active page has open.
     sockets: crate::network::websocket::SocketManager,
+    /// The channel XMLHttpRequest answers travel back on, from the runtime to
+    /// the frame clock. Made with the first request; the sender is cloned into
+    /// each request task, the receiver is drained every frame.
+    xhr_tx: Option<std::sync::mpsc::Sender<crate::js::xhr::XhrResult>>,
+    xhr_rx: Option<std::sync::mpsc::Receiver<crate::js::xhr::XhrResult>>,
     /// Files the window manager has handed us, waiting to be delivered to the
     /// page as one drop rather than one per file.
     pending_file_drops: Vec<std::path::PathBuf>,
@@ -602,6 +607,8 @@ impl ArutoApp {
             toasts: crate::browser::notifications::ToastStack::default(),
             drag: crate::browser::dragdrop::DragState::default(),
             sockets: crate::network::websocket::SocketManager::new(),
+            xhr_tx: None,
+            xhr_rx: None,
             pending_file_drops: Vec::new(),
             bookmark_pane_open: true,
             collapsed_bookmark_folders: std::collections::HashSet::new(),
@@ -4054,10 +4061,75 @@ impl ArutoApp {
         changed
     }
 
-    /// Drop every socket the page being left had open.
+    /// Drop everything the page being left had in flight: its sockets, its
+    /// scheduled timers, its requests. Each belongs to the document that
+    /// started them, not to whatever document shows next.
     fn close_page_sockets(&mut self) {
         self.sockets.close_all();
         crate::js::websocket::reset();
+        crate::js::timers::reset();
+        crate::js::xhr::reset();
+    }
+
+    /// Run every timer callback whose time has come, on the frame clock.
+    ///
+    /// A callback is script like any other: it runs here, never in the middle
+    /// of the script that scheduled it. One that schedules another is picked
+    /// up by the next frame, which is the same patience a browser shows.
+    fn pump_timers(&mut self) -> bool {
+        let due = crate::js::timers::take_due(std::time::Instant::now());
+        if due.is_empty() {
+            return false;
+        }
+        if let Some(page) = self.tab_manager.get_active_tab_page_mut() {
+            for event in &due {
+                page.deliver_timer_callback(event);
+            }
+        }
+        true
+    }
+
+    /// Start the XMLHttpRequests a page queued and deliver the answers that
+    /// have come back — the same frame-clock division [`Self::pump_sockets`]
+    /// makes, through the shared HTTP client on the runtime.
+    fn pump_xhrs(&mut self) -> bool {
+        let Some(runtime) = self.tokio_rt.as_ref().map(|rt| rt.handle().clone()) else {
+            return false;
+        };
+
+        let mut changed = false;
+
+        // Answers that came back while the last frame was being drawn.
+        while let Some(receiver) = self.xhr_rx.as_ref() {
+            match receiver.try_recv() {
+                Ok(result) => {
+                    if let Some(page) = self.tab_manager.get_active_tab_page_mut() {
+                        page.deliver_xhr_result(&result);
+                    }
+                    changed = true;
+                }
+                Err(_) => break,
+            }
+        }
+
+        let pending = crate::js::xhr::take_pending();
+        if !pending.is_empty() {
+            if self.xhr_tx.is_none() {
+                let (tx, rx) = std::sync::mpsc::channel();
+                self.xhr_tx = Some(tx);
+                self.xhr_rx = Some(rx);
+            }
+            let tx = self
+                .xhr_tx
+                .clone()
+                .expect("the channel was just made or already held");
+            for wanted in pending {
+                log::info!("XMLHttpRequest {} {}", wanted.method, wanted.url);
+                runtime.spawn(crate::js::xhr::perform(wanted, tx.clone()));
+            }
+            changed = true;
+        }
+        changed
     }
 
     /// The layout-space point a window position falls on in the page.
@@ -5356,6 +5428,14 @@ impl ApplicationHandler for ArutoApp {
                 }
 
                 if self.pump_sockets() {
+                    self.recompose();
+                }
+
+                if self.pump_timers() {
+                    self.recompose();
+                }
+
+                if self.pump_xhrs() {
                     self.recompose();
                 }
 

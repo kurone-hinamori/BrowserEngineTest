@@ -691,7 +691,7 @@ static INSECURE_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
 
 /// The client to send this request with: the verifying one, unless the user has
 /// explicitly accepted this host's certificate.
-fn client_for(url: &str) -> &'static reqwest::Client {
+pub fn client_for(url: &str) -> &'static reqwest::Client {
     match security::host_of(url) {
         Some(host) if security::has_cert_exception(&host) => {
             log::warn!("{host}: proceeding with an unverified certificate at the user's request");

@@ -709,6 +709,20 @@ impl Page {
         self.recompute_with_hover(&[]);
     }
 
+    /// Hand one XMLHttpRequest answer to the request's handlers.
+    pub fn deliver_xhr_result(&mut self, result: &crate::js::xhr::XhrResult) {
+        self.make_active();
+        crate::js::xhr::deliver(&mut self.js_context, result);
+        self.recompute_with_hover(&[]);
+    }
+
+    /// Run one due timer callback.
+    pub fn deliver_timer_callback(&mut self, event: &crate::js::timers::TimerEvent) {
+        self.make_active();
+        crate::js::timers::deliver(&mut self.js_context, event);
+        self.recompute_with_hover(&[]);
+    }
+
     /// The document embedded in a given element, if one has been loaded.
     pub fn frame(&self, dom_node_id: u32) -> Option<&Page> {
         self.frames.get(&dom_node_id).map(|page| page.as_ref())
@@ -739,6 +753,8 @@ impl Page {
         crate::js::canvas::set_active_canvases(Some(self.canvases.clone()));
         crate::js::storage::set_active_storage(Some(self.storage.clone()));
         crate::js::websocket::set_page_url(&self.page_url);
+        crate::js::xhr::set_page_url(&self.page_url);
+        crate::js::dom::set_page_url(&self.page_url);
     }
 
     /// The surface of every canvas that has been drawn on, by DOM node id.

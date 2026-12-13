@@ -1,0 +1,350 @@
+//! The timer functions, as a page sees them.
+//!
+//! `setTimeout`, `clearTimeout`, `setInterval` and `clearInterval` are the
+//! same division of labour [`super::websocket`] makes: a script schedules a
+//! callback here, and the window thread — which owns the clock and the frame
+//! loop — decides when it has come due and delivers it. A callback therefore
+//! never runs in the middle of the script that scheduled it.
+
+use std::cell::RefCell;
+use std::time::{Duration, Instant};
+
+use boa_engine::{Context, JsResult, JsValue, NativeFunction, js_string, object::JsObject};
+
+pub type TimerId = u32;
+
+/// A callback the window thread has found due and is about to run.
+pub struct TimerEvent {
+    pub id: TimerId,
+    pub callback: JsObject,
+    pub args: Vec<JsValue>,
+}
+
+/// One scheduled callback.
+struct Timer {
+    callback: JsObject,
+    due: Instant,
+    /// `Some` for `setInterval`: the callback runs again every interval.
+    interval: Option<Duration>,
+    args: Vec<JsValue>,
+}
+
+thread_local! {
+    /// Every timer this page has scheduled and not yet cancelled.
+    static TIMERS: RefCell<Vec<(TimerId, Timer)>> = const { RefCell::new(Vec::new()) };
+    /// The id the next timer will get.
+    static NEXT_ID: RefCell<TimerId> = const { RefCell::new(1) };
+}
+
+/// Forget every timer, as leaving a page does.
+pub fn reset() {
+    TIMERS.with(|timers| timers.borrow_mut().clear());
+    NEXT_ID.with(|next| *next.borrow_mut() = 1);
+}
+
+fn next_id() -> TimerId {
+    NEXT_ID.with(|next| {
+        let mut next = next.borrow_mut();
+        let id = *next;
+        *next += 1;
+        id
+    })
+}
+
+/// The delay a script asked for: a non-negative number, in milliseconds.
+fn delay_ms(value: Option<&JsValue>) -> f64 {
+    let ms = value
+        .and_then(|value| value.as_number())
+        .filter(|ms| ms.is_finite() && *ms > 0.0)
+        .unwrap_or(0.0);
+    ms
+}
+
+/// Schedule `callback` after `delay` milliseconds, once — or, when
+/// `repeating`, again after every delay.
+fn schedule(args: &[JsValue], repeating: bool) -> Result<JsValue, boa_engine::JsError> {
+    let callback = args
+        .first()
+        .and_then(|value| value.as_callable())
+        .ok_or_else(|| {
+            boa_engine::JsError::from_opaque(JsValue::from(js_string!(
+                "TypeError: the callback is not a function"
+            )))
+        })?;
+    let delay = Duration::from_secs_f64(delay_ms(args.get(1)) / 1000.0);
+    let id = next_id();
+    TIMERS.with(|timers| {
+        timers.borrow_mut().push((
+            id,
+            Timer {
+                callback: callback.clone(),
+                due: Instant::now() + delay,
+                interval: repeating.then_some(delay),
+                args: args.iter().skip(2).cloned().collect(),
+            },
+        ))
+    });
+    Ok(JsValue::new(id as f64))
+}
+
+fn set_timeout(_this: &JsValue, args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
+    schedule(args, false)
+}
+
+fn set_interval(_this: &JsValue, args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
+    schedule(args, true)
+}
+
+fn clear(_this: &JsValue, args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
+    if let Some(id) = args.first().and_then(|value| value.as_number()) {
+        let id = id as TimerId;
+        TIMERS.with(|timers| timers.borrow_mut().retain(|(known, _)| *known != id));
+    }
+    Ok(JsValue::undefined())
+}
+
+/// Take every timer whose time has come, and update the table for the next
+/// frame: an interval is re-armed before its callback is delivered, a timeout
+/// is dropped.
+///
+/// The window thread calls this on its frame clock; a script never does.
+pub fn take_due(now: Instant) -> Vec<TimerEvent> {
+    TIMERS.with(|timers| {
+        let mut timers = timers.borrow_mut();
+        let mut due = Vec::new();
+        let mut kept = Vec::new();
+        for (id, timer) in timers.drain(..) {
+            if timer.due > now {
+                kept.push((id, timer));
+                continue;
+            }
+            let event = TimerEvent {
+                id,
+                callback: timer.callback.clone(),
+                args: timer.args.clone(),
+            };
+            match timer.interval {
+                Some(interval) => {
+                    let mut timer = timer;
+                    timer.due = now + interval.max(Duration::from_millis(4));
+                    kept.push((id, timer));
+                }
+                None => {}
+            }
+            due.push(event);
+        }
+        *timers = kept;
+        due
+    })
+}
+
+/// Run one due callback on the page's context.
+///
+/// The window thread calls this through the page, on the frame clock, never
+/// while a script is already running.
+pub fn deliver(context: &mut Context, event: &TimerEvent) {
+    if let Err(error) = event
+        .callback
+        .call(&JsValue::undefined(), &event.args, context)
+    {
+        log::warn!("a timer callback threw: {error}");
+    }
+}
+
+/// Install the four timer globals.
+pub fn install(context: &mut Context) -> JsResult<()> {
+    let realm = context.realm().clone();
+    for (name, length, function) in [
+        (
+            "setTimeout",
+            2usize,
+            set_timeout as fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>,
+        ),
+        (
+            "clearTimeout",
+            1,
+            clear as fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>,
+        ),
+        (
+            "setInterval",
+            2,
+            set_interval as fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>,
+        ),
+        (
+            "clearInterval",
+            1,
+            clear as fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>,
+        ),
+    ] {
+        context.register_global_callable(
+            js_string!(name.to_string()),
+            length,
+            NativeFunction::from_fn_ptr(function),
+        )?;
+        let value = JsValue::from(NativeFunction::from_fn_ptr(function).to_js_function(&realm));
+        crate::js::dom::set_window_property(context, name, value);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::page::Page;
+    use std::time::Duration;
+
+    fn page_at(script: &str) -> Page {
+        reset();
+        let mut page = Page::new(
+            "<html><body><div id='out'></div></body></html>",
+            "",
+            800.0,
+            600.0,
+        );
+        page.page_url = "https://example.test/".to_string();
+        page.eval_script(script);
+        page
+    }
+
+    fn attribute(page: &Page, name: &str) -> Option<String> {
+        page.arena
+            .find_by_id("out")
+            .and_then(|node| page.arena.get_attribute(node, name))
+    }
+
+    #[test]
+    fn the_four_functions_exist() {
+        let page = page_at(
+            "document.getElementById('out').setAttribute('data-t', \
+             [typeof setTimeout, typeof clearTimeout, typeof setInterval, typeof clearInterval].join(' '));",
+        );
+        assert_eq!(
+            attribute(&page, "data-t"),
+            Some("function function function function".to_string())
+        );
+    }
+
+    #[test]
+    fn set_timeout_returns_an_id_and_does_not_run_at_once() {
+        let page = page_at(
+            "var t = setTimeout(function () {
+                 document.getElementById('out').setAttribute('data-ran', 'yes');
+             }, 50);
+             document.getElementById('out').setAttribute('data-t', typeof t);",
+        );
+        assert_eq!(attribute(&page, "data-t"), Some("number".to_string()));
+        assert_eq!(attribute(&page, "data-ran"), None);
+
+        // Not yet due: nothing comes out.
+        assert!(take_due(Instant::now()).is_empty());
+    }
+
+    #[test]
+    fn a_due_timer_runs_on_delivery_and_is_dropped() {
+        let mut page = page_at(
+            "setTimeout(function () {
+                 document.getElementById('out').setAttribute('data-ran', 'yes');
+             }, 10);",
+        );
+        let due = take_due(Instant::now() + Duration::from_millis(20));
+        assert_eq!(due.len(), 1);
+        page.deliver_timer_callback(&due[0]);
+        assert_eq!(attribute(&page, "data-ran"), Some("yes".to_string()));
+        // A timeout fires once: the table is empty afterwards.
+        assert!(TIMERS.with(|timers| timers.borrow().is_empty()));
+    }
+
+    #[test]
+    fn extra_arguments_reach_the_callback() {
+        let mut page = page_at(
+            "setTimeout(function (a, b) {
+                 document.getElementById('out').setAttribute('data-args', a + ' ' + b);
+             }, 10, 'x', 'y');",
+        );
+        let due = take_due(Instant::now() + Duration::from_millis(20));
+        assert_eq!(due.len(), 1);
+        page.deliver_timer_callback(&due[0]);
+        assert_eq!(attribute(&page, "data-args"), Some("x y".to_string()));
+    }
+
+    #[test]
+    fn clear_timeout_removes_the_timer() {
+        let page = page_at(
+            "var t = setTimeout(function () {
+                 document.getElementById('out').setAttribute('data-ran', 'yes');
+             }, 10);
+             clearTimeout(t);",
+        );
+        assert!(TIMERS.with(|timers| timers.borrow().is_empty()));
+        assert!(take_due(Instant::now() + Duration::from_secs(60)).is_empty());
+    }
+
+    #[test]
+    fn an_interval_fires_again_every_interval() {
+        let mut page = page_at(
+            "setInterval(function () {
+                 var out = document.getElementById('out');
+                 out.setAttribute('data-count', String(Number(out.getAttribute('data-count') || '0') + 1));
+             }, 100);",
+        );
+        let start = Instant::now();
+        let due = take_due(start + Duration::from_millis(120));
+        assert_eq!(due.len(), 1);
+        page.deliver_timer_callback(&due[0]);
+
+        // Re-armed, so not due again immediately.
+        assert!(take_due(start + Duration::from_millis(150)).is_empty());
+        let due = take_due(start + Duration::from_millis(300));
+        assert_eq!(due.len(), 1);
+        page.deliver_timer_callback(&due[0]);
+
+        assert_eq!(attribute(&page, "data-count"), Some("2".to_string()));
+        // And it is still armed: `clearInterval` is the only way to stop it.
+        assert_eq!(TIMERS.with(|timers| timers.borrow().len()), 1);
+    }
+
+    #[test]
+    fn clear_interval_stops_an_interval() {
+        let page = page_at(
+            "var t = setInterval(function () {}, 100);
+             clearInterval(t);",
+        );
+        assert!(TIMERS.with(|timers| timers.borrow().is_empty()));
+    }
+
+    #[test]
+    fn a_non_function_callback_throws() {
+        let page = page_at(
+            "try { setTimeout('not a function', 10);
+                 document.getElementById('out').setAttribute('data-r', 'no throw'); }
+             catch (e) { document.getElementById('out').setAttribute('data-r', 'threw'); }",
+        );
+        assert_eq!(attribute(&page, "data-r"), Some("threw".to_string()));
+    }
+
+    #[test]
+    fn a_callback_that_throws_does_not_break_the_frame() {
+        let mut page = page_at(
+            "setTimeout(function () { throw new Error('boom'); }, 10);
+             setTimeout(function () {
+                 document.getElementById('out').setAttribute('data-next', 'ran');
+             }, 10);",
+        );
+        let due = take_due(Instant::now() + Duration::from_millis(20));
+        assert_eq!(due.len(), 2);
+        page.deliver_timer_callback(&due[0]);
+        page.deliver_timer_callback(&due[1]);
+        assert_eq!(attribute(&page, "data-next"), Some("ran".to_string()));
+    }
+
+    #[test]
+    fn reset_forgets_every_timer() {
+        let _page = page_at(
+            "setTimeout(function () {}, 10);
+             setInterval(function () {}, 100);",
+        );
+        assert_eq!(TIMERS.with(|timers| timers.borrow().len()), 2);
+        reset();
+        assert!(TIMERS.with(|timers| timers.borrow().is_empty()));
+    }
+}
