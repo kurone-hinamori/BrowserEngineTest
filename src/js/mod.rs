@@ -136,6 +136,21 @@ mod tests {
         assert_eq!(res.as_number(), Some(2.0));
     }
 
+    /// `navigator.userAgent` and the HTTP `User-Agent` header are one string,
+    /// served from one constant; a site comparing the two must not see a
+    /// mismatch.
+    #[test]
+    fn navigator_user_agent_matches_the_http_header() {
+        let mut ctx = init_js_engine();
+        let ua = ctx
+            .eval(Source::from_bytes("navigator.userAgent"))
+            .expect("navigator.userAgent evaluates")
+            .as_string()
+            .expect("a string")
+            .to_std_string_escaped();
+        assert_eq!(ua, crate::network::USER_AGENT);
+    }
+
     #[test]
     fn test_js_dom_manipulation() {
         let arena = crate::html::parse_html("<div id='target'>Original</div>");

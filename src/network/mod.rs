@@ -556,8 +556,71 @@ use std::sync::{Arc, LazyLock};
 /// What we tell servers we are.
 ///
 /// A browser UA rather than our own name: a great many sites serve a different
-/// document, or refuse outright, to anything they do not recognise.
-const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+/// document, or refuse outright, to anything they do not recognise. We do not
+/// hide that we are aruto, though — the `aruto/<version>` product token is
+/// appended, the way Edge appends `Edg/…` — so a server that looks can always
+/// tell who we are. [`crate::js`] reports this exact string as
+/// `navigator.userAgent`, so the HTTP header and the JS property never
+/// disagree.
+///
+/// The Chrome major version here is the one the `sec-ch-ua` client hints in
+/// [`browser_default_headers`] claim; keep the two in step.
+pub const USER_AGENT: &str = concat!(
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) ",
+    "Chrome/143.0.0.0 Safari/537.36 aruto/",
+    env!("CARGO_PKG_VERSION")
+);
+
+/// The request headers a current Chrome sends on a top-level navigation.
+///
+/// These are honest browser defaults, not fingerprint spoofing: they describe
+/// what a real Chrome on Windows sends on a fresh address-bar navigation, and
+/// nothing here touches the TLS handshake or tries to defeat a WAF's
+/// JavaScript challenge. A site that challenges with a script we cannot run
+/// will still challenge us; these headers only stop the most basic "this does
+/// not look like a browser at all" refusals.
+///
+/// Applied as client-level defaults, so they go on every request aruto makes —
+/// documents and subresources alike. A real browser varies `Sec-Fetch-dest`
+/// per subresource (`image`, `style`, …); sending the navigation values
+/// everywhere is a small unrealistic detail, but it is what the measured
+/// browser-like probe sent, and the WAF that answers the document is what these
+/// are meant to satisfy.
+///
+/// `Accept-Encoding` is deliberately *not* set: aruto has no automatic response
+/// decompression, so advertising gzip would risk a body we cannot decode. The
+/// measured probe also sent none.
+///
+/// The `sec-ch-ua` brand versions match the Chrome major version in
+/// [`USER_AGENT`]; keep the two in step.
+fn browser_default_headers() -> reqwest::header::HeaderMap {
+    use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+    let mut headers = HeaderMap::new();
+    for (name, value) in [
+        (
+            "accept",
+            "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
+        ),
+        ("accept-language", "ja,en-US;q=0.9,en;q=0.8"),
+        (
+            "sec-ch-ua",
+            "\"Chromium\";v=\"143\", \"Google Chrome\";v=\"143\", \"Not.A/Brand\";v=\"24\"",
+        ),
+        ("sec-ch-ua-mobile", "?0"),
+        ("sec-ch-ua-platform", "\"Windows\""),
+        ("sec-fetch-dest", "document"),
+        ("sec-fetch-mode", "navigate"),
+        ("sec-fetch-site", "none"),
+        ("sec-fetch-user", "?1"),
+        ("upgrade-insecure-requests", "1"),
+    ] {
+        headers.insert(
+            HeaderName::from_bytes(name.as_bytes()).expect("a valid header name"),
+            HeaderValue::from_str(value).expect("a valid header value"),
+        );
+    }
+    headers
+}
 
 /// How many redirects to follow before giving up.
 const MAX_REDIRECTS: usize = 10;
@@ -597,6 +660,7 @@ pub fn save_cookies() {
 static HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder()
         .user_agent(USER_AGENT)
+        .default_headers(browser_default_headers())
         .cookie_provider(COOKIE_JAR.clone())
         .redirect(reqwest::redirect::Policy::limited(MAX_REDIRECTS))
         .build()
@@ -617,6 +681,7 @@ pub fn http_client() -> &'static reqwest::Client {
 static INSECURE_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder()
         .user_agent(USER_AGENT)
+        .default_headers(browser_default_headers())
         .cookie_provider(COOKIE_JAR.clone())
         .redirect(reqwest::redirect::Policy::limited(MAX_REDIRECTS))
         .danger_accept_invalid_certs(true)
@@ -1294,6 +1359,142 @@ mod tests {
             fetch_result.content.contains("<!DOCTYPE") || fetch_result.content.contains("<html")
         );
         assert!(fetch_result.final_url.starts_with("http://example.com"));
+    }
+
+    // ------ Browser identity: UA and navigation headers ------
+
+    #[test]
+    fn user_agent_names_a_current_chrome_and_aruto() {
+        assert!(
+            USER_AGENT.contains("Chrome/143.0.0.0"),
+            "the UA must claim the same Chrome major the sec-ch-ua hints do: {USER_AGENT}"
+        );
+        assert!(
+            USER_AGENT.ends_with(&format!(" aruto/{}", env!("CARGO_PKG_VERSION"))),
+            "the UA must keep the aruto product token: {USER_AGENT}"
+        );
+
+        // The UA's Chrome major and the sec-ch-ua brand versions are one number;
+        // a future bump that moves one without the other is exactly the drift
+        // this guards against.
+        let chrome_major = USER_AGENT
+            .split("Chrome/")
+            .nth(1)
+            .and_then(|rest| rest.split('.').next())
+            .expect("a Chrome major version");
+        let headers = browser_default_headers();
+        let sec_ch_ua = headers
+            .get("sec-ch-ua")
+            .and_then(|v| v.to_str().ok())
+            .expect("sec-ch-ua");
+        assert!(
+            sec_ch_ua.contains(&format!("v=\"{chrome_major}\"")),
+            "sec-ch-ua {sec_ch_ua} disagrees with the UA's Chrome/{chrome_major}"
+        );
+    }
+
+    #[test]
+    fn browser_default_headers_are_the_measured_navigation_set() {
+        let headers = browser_default_headers();
+        let expected = [
+            (
+                "accept",
+                "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
+            ),
+            ("accept-language", "ja,en-US;q=0.9,en;q=0.8"),
+            (
+                "sec-ch-ua",
+                "\"Chromium\";v=\"143\", \"Google Chrome\";v=\"143\", \"Not.A/Brand\";v=\"24\"",
+            ),
+            ("sec-ch-ua-mobile", "?0"),
+            ("sec-ch-ua-platform", "\"Windows\""),
+            ("sec-fetch-dest", "document"),
+            ("sec-fetch-mode", "navigate"),
+            ("sec-fetch-site", "none"),
+            ("sec-fetch-user", "?1"),
+            ("upgrade-insecure-requests", "1"),
+        ];
+        assert_eq!(
+            headers.len(),
+            expected.len(),
+            "no extra headers without a reason"
+        );
+        for (name, value) in expected {
+            let sent = headers
+                .get(name)
+                .unwrap_or_else(|| panic!("{name} is missing from the defaults"));
+            assert_eq!(sent.to_str().expect("ascii value"), value, "{name}");
+        }
+        // Deliberately absent: aruto cannot decompress a gzip body itself, so
+        // advertising Accept-Encoding would risk an undecodable response.
+        assert!(headers.get(reqwest::header::ACCEPT_ENCODING).is_none());
+    }
+
+    /// The defaults must actually reach the wire — that is the wiring a server
+    /// sees, and what the measured browser-like probe got right.
+    #[tokio::test]
+    async fn the_client_sends_the_browser_headers_on_the_wire() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind a local port");
+        let addr = listener.local_addr().expect("local address");
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                let n = socket.read(&mut chunk).await.expect("read");
+                if n == 0 {
+                    break;
+                }
+                request.extend_from_slice(&chunk[..n]);
+                if request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let request = String::from_utf8_lossy(&request).into_owned();
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await
+                .expect("write response");
+            request
+        });
+
+        let response = http_client()
+            .get(format!("http://{addr}/"))
+            .send()
+            .await
+            .expect("the request reaches the local listener");
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+
+        let request = server.await.expect("server task");
+        let sent: Vec<(String, String)> = request
+            .lines()
+            .skip(1)
+            .take_while(|line| !line.trim().is_empty())
+            .filter_map(|line| line.split_once(':'))
+            .map(|(name, value)| (name.trim().to_ascii_lowercase(), value.trim().to_string()))
+            .collect();
+
+        for (name, value) in browser_default_headers().iter() {
+            let seen = sent
+                .iter()
+                .find(|(n, _)| n == name.as_str())
+                .unwrap_or_else(|| panic!("{name} is not on the wire:\n{request}"));
+            assert_eq!(
+                seen.1,
+                value.to_str().expect("ascii value"),
+                "{name} carries the wrong value"
+            );
+        }
+        let ua = sent
+            .iter()
+            .find(|(n, _)| n == "user-agent")
+            .unwrap_or_else(|| panic!("user-agent is not on the wire:\n{request}"));
+        assert_eq!(ua.1, USER_AGENT, "the wire UA is the shared constant");
     }
 
     /// Encode `text` with a named encoding, for round-trip decode tests.
