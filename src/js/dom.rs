@@ -282,9 +282,11 @@ pub fn init_dom_bindings_with_arena(context: &mut Context, arena: SharedArena) -
     let navigator = ObjectInitializer::new(context)
         .property(
             js_string!("userAgent"),
-            // From the crate's own version, so it cannot drift out of step
-            // with it the way a written-out number does.
-            js_string!(concat!("aruto/", env!("CARGO_PKG_VERSION"))),
+            // The exact string sent as the HTTP `User-Agent` (one constant, so
+            // the two cannot drift apart and a page cannot tell them by
+            // asking). It still carries the `aruto/<version>` product token,
+            // built from the crate's own version, so it says who we are.
+            js_string!(crate::network::USER_AGENT),
             boa_engine::property::Attribute::READONLY,
         )
         .build();
