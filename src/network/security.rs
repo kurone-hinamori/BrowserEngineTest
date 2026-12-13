@@ -112,6 +112,9 @@ pub enum ResourceKind {
     /// A nested browsing context: an `<iframe>`, or an `<object>`/`<embed>`
     /// pointing at a document.
     Frame,
+    /// A fetch a script started itself — `XMLHttpRequest` and friends —
+    /// governed by `connect-src`.
+    Fetch,
 }
 
 impl ResourceKind {
@@ -124,6 +127,7 @@ impl ResourceKind {
             ResourceKind::Image => "img-src",
             ResourceKind::Font => "font-src",
             ResourceKind::Frame => "frame-src",
+            ResourceKind::Fetch => "connect-src",
         }
     }
 

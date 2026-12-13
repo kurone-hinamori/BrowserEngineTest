@@ -1869,6 +1869,12 @@ impl ArutoApp {
         // being replaced, and does not carry over to the new one.
         self.focused_page_input = None;
 
+        // The outgoing page owned every timer and request in flight. Reset
+        // before the new document is built: its inline scripts run inside
+        // `Page::new`, and nothing the old page scheduled may reach them.
+        crate::js::timers::reset();
+        crate::js::xhr::reset();
+
         let mut new_page = crate::page::Page::new(html_source, css_source, w, h);
         let zoom = self.active_zoom();
         if (zoom - 1.0).abs() > 0.001 {
@@ -2669,6 +2675,15 @@ impl ArutoApp {
         // hold that id on the new page.
         self.focused_page_input = None;
 
+        // The outgoing page owned every timer and request in flight. Reset
+        // here, before the new document is built: inline scripts run inside
+        // `Page::new_with_csp` below, and a callback or answer the old page
+        // scheduled must not be delivered to the new one. (It used to be reset
+        // in `close_page_sockets`, which runs only after this — too late: the
+        // new page's scripts had already run against the old page's state.)
+        crate::js::timers::reset();
+        crate::js::xhr::reset();
+
         let mut new_page = crate::page::Page::new_with_csp(html_source, css_source, w, h, csp);
         if let Some(url) = &base_url {
             new_page.page_url = url.to_string();
@@ -3403,6 +3418,11 @@ impl ArutoApp {
 
     /// Creates a new blank tab, activates it, and focuses the address bar.
     pub fn create_new_tab(&mut self) -> crate::browser::tab::TabId {
+        // The current page is being left for a blank one: its timers and
+        // requests belong to the document that scheduled them, not to
+        // whatever shows next.
+        crate::js::timers::reset();
+        crate::js::xhr::reset();
         let id = self.tab_manager.create_tab();
         self.tab_manager.activate_tab(id);
         self.address_input.clear();
@@ -3417,7 +3437,16 @@ impl ArutoApp {
     /// Closes a specified tab and updates active tab state.
     pub fn close_tab(&mut self, tab_id: crate::browser::tab::TabId) {
         self.group_manager.remove_tab_from_any_group(tab_id);
+        let was_active = self.tab_manager.active_tab_id() == Some(tab_id);
         self.tab_manager.close_tab(tab_id);
+        // Closing the showing tab hands the window thread to another
+        // document (its neighbour, or a fresh blank one): the closed page's
+        // timers and requests must not be delivered to it. A background tab
+        // closing changes nothing for the page on screen.
+        if was_active {
+            crate::js::timers::reset();
+            crate::js::xhr::reset();
+        }
         if self.tab_manager.active_tab_id().is_none() {
             let new_id = self.tab_manager.create_tab();
             self.tab_manager.activate_tab(new_id);
@@ -4061,14 +4090,14 @@ impl ArutoApp {
         changed
     }
 
-    /// Drop everything the page being left had in flight: its sockets, its
-    /// scheduled timers, its requests. Each belongs to the document that
-    /// started them, not to whatever document shows next.
+    /// Drop everything the page being left had in flight: its sockets and
+    /// websocket state. Timers and requests are *not* reset here — they are
+    /// reset where the incoming document is built, before its inline scripts
+    /// run; by the time this runs the new page's scripts have already been
+    /// executing against whatever state was left behind.
     fn close_page_sockets(&mut self) {
         self.sockets.close_all();
         crate::js::websocket::reset();
-        crate::js::timers::reset();
-        crate::js::xhr::reset();
     }
 
     /// Run every timer callback whose time has come, on the frame clock.
@@ -4849,6 +4878,15 @@ impl ApplicationHandler for ArutoApp {
                                     self.reload_active_tab();
                                 }
                                 HitTestResult::TabButton(tab_id) => {
+                                    // Switching to another tab hands the window
+                                    // thread to that tab's document: the current
+                                    // page's timers and requests belong to it,
+                                    // not to the page shown next. Clicking the
+                                    // tab already showing changes no document.
+                                    if self.tab_manager.active_tab_id() != Some(tab_id) {
+                                        crate::js::timers::reset();
+                                        crate::js::xhr::reset();
+                                    }
                                     self.tab_manager.activate_tab(tab_id);
                                     if let Some(tab) = self.tab_manager.active_tab() {
                                         self.address_input = tab.url.clone();
@@ -5498,6 +5536,13 @@ impl ApplicationHandler for ArutoApp {
                                     let idx =
                                         tabs.iter().position(|&id| id == current).unwrap_or(0);
                                     let next_idx = (idx + 1) % tabs.len();
+                                    // Same as clicking a tab: the document on
+                                    // screen changes, so the current page's
+                                    // timers and requests go with it.
+                                    if tabs[next_idx] != current {
+                                        crate::js::timers::reset();
+                                        crate::js::xhr::reset();
+                                    }
                                     self.tab_manager.activate_tab(tabs[next_idx]);
                                     if let Some(tab) = self.tab_manager.active_tab() {
                                         self.address_input = tab.url.clone();

@@ -16,6 +16,10 @@ pub type TimerId = u32;
 /// A callback the window thread has found due and is about to run.
 pub struct TimerEvent {
     pub id: TimerId,
+    /// Which document scheduled this callback. Delivery drops an event
+    /// whose generation is no longer current, so a callback taken out of
+    /// one document's table is never run on the next one.
+    pub generation: u64,
     pub callback: JsObject,
     pub args: Vec<JsValue>,
 }
@@ -32,14 +36,32 @@ struct Timer {
 thread_local! {
     /// Every timer this page has scheduled and not yet cancelled.
     static TIMERS: RefCell<Vec<(TimerId, Timer)>> = const { RefCell::new(Vec::new()) };
-    /// The id the next timer will get.
+    /// The id the next timer will get. Never reset: ids stay
+    /// monotonically increasing across documents, so a stale id from a
+    /// previous page can never collide with a new page's first timer.
     static NEXT_ID: RefCell<TimerId> = const { RefCell::new(1) };
+    /// Which document the timers in this thread belong to. [`reset`]
+    /// bumps it, so work taken out of the previous document's tables —
+    /// a [`TimerEvent`] already handed to the frame loop — can be told
+    /// apart from the new document's.
+    static GENERATION: RefCell<u64> = const { RefCell::new(0) };
+}
+
+/// Which document the scheduled timers belong to.
+pub fn current_generation() -> u64 {
+    GENERATION.with(|generation| *generation.borrow())
 }
 
 /// Forget every timer, as leaving a page does.
+///
+/// The generation goes up, so events taken out before the page was left
+/// are dropped on delivery instead of running on the next document. The
+/// id counter is deliberately not reset: ids keep climbing, so a stale
+/// `clearTimeout(1)` from the old document cannot cancel the new
+/// document's first timer.
 pub fn reset() {
     TIMERS.with(|timers| timers.borrow_mut().clear());
-    NEXT_ID.with(|next| *next.borrow_mut() = 1);
+    GENERATION.with(|generation| *generation.borrow_mut() += 1);
 }
 
 fn next_id() -> TimerId {
@@ -120,6 +142,7 @@ pub fn take_due(now: Instant) -> Vec<TimerEvent> {
             }
             let event = TimerEvent {
                 id,
+                generation: current_generation(),
                 callback: timer.callback.clone(),
                 args: timer.args.clone(),
             };
@@ -141,8 +164,14 @@ pub fn take_due(now: Instant) -> Vec<TimerEvent> {
 /// Run one due callback on the page's context.
 ///
 /// The window thread calls this through the page, on the frame clock, never
-/// while a script is already running.
+/// while a script is already running. An event taken out of a table that has
+/// since been reset — the page was left between the take and the delivery —
+/// belongs to a document that is gone, and is dropped here.
 pub fn deliver(context: &mut Context, event: &TimerEvent) {
+    if event.generation != current_generation() {
+        log::debug!("dropped a timer callback from a document already left");
+        return;
+    }
     if let Err(error) = event
         .callback
         .call(&JsValue::undefined(), &event.args, context)
@@ -346,5 +375,40 @@ mod tests {
         assert_eq!(TIMERS.with(|timers| timers.borrow().len()), 2);
         reset();
         assert!(TIMERS.with(|timers| timers.borrow().is_empty()));
+    }
+
+    #[test]
+    fn a_callback_taken_out_before_the_page_was_left_is_not_delivered() {
+        let mut page = page_at(
+            "setTimeout(function () {
+                 document.getElementById('out').setAttribute('data-ran', 'yes');
+             }, 10);",
+        );
+        // The frame loop takes the callback out, then the page is left
+        // before delivery: the callback belongs to the document that is
+        // gone and must not run on the next one.
+        let due = take_due(Instant::now() + Duration::from_millis(20));
+        assert_eq!(due.len(), 1);
+        reset();
+        page.deliver_timer_callback(&due[0]);
+        assert_eq!(attribute(&page, "data-ran"), None);
+    }
+
+    #[test]
+    fn ids_keep_climbing_across_pages() {
+        let first = page_at(
+            "document.getElementById('out').setAttribute('data-id', setTimeout(function () {}, 10));",
+        );
+        let first_id = attribute(&first, "data-id").unwrap();
+        let second = page_at(
+            "document.getElementById('out').setAttribute('data-id', setTimeout(function () {}, 10));",
+        );
+        let second_id = attribute(&second, "data-id").unwrap();
+        let second_id: f64 = second_id.parse().unwrap();
+        let first_id: f64 = first_id.parse().unwrap();
+        assert!(
+            second_id > first_id,
+            "the new page's first timer id ({second_id}) must not restart below the old page's ({first_id})"
+        );
     }
 }

@@ -754,6 +754,8 @@ impl Page {
         crate::js::storage::set_active_storage(Some(self.storage.clone()));
         crate::js::websocket::set_page_url(&self.page_url);
         crate::js::xhr::set_page_url(&self.page_url);
+        // XHR scope checks need the document's policy, not just its URL.
+        crate::js::xhr::set_page_csp(Some(&self.csp));
         crate::js::dom::set_page_url(&self.page_url);
     }
 

@@ -2,15 +2,17 @@
 //!
 //! The object a page holds is a handle: an id, its state, and the handlers it
 //! has been given. The request itself belongs to the window thread, which hands
-//! it to the shared HTTP client on the tokio runtime; the answer comes back on
+//! it to the XHR HTTP client on the tokio runtime; the answer comes back on
 //! the frame clock, never in the middle of a script that is already running.
 //! This is the same division [`super::websocket`] makes, for the same reason.
 //!
-//! The request goes through [`crate::network::client_for`], so it carries the
-//! browser's standard headers, shares the process-wide cookie jar, honours
-//! certificate exceptions, and follows the same redirect limit as every other
-//! fetch. Nothing here is a way around a site: the URL scoping rules are the
-//! same ones the rest of the network layer applies.
+//! The request goes through [`crate::network::xhr_client_for`], so it carries
+//! the browser's standard headers and shares the process-wide cookie jar, and
+//! it honours certificate exceptions like every other fetch. Redirects are
+//! walked one hop at a time here rather than by the HTTP client, so that every
+//! hop passes the same scope checks the document's own request did. Nothing
+//! here is a way around a site: the URL scoping rules are the same ones the
+//! rest of the network layer applies.
 
 use std::cell::RefCell;
 use std::time::Duration;
@@ -21,7 +23,10 @@ use boa_engine::{
     property::Attribute,
 };
 
-use crate::network::security::{MixedContent, ResourceKind, check_mixed_content};
+use crate::network::security::{
+    Csp, ResourceKind, SubresourceDecision, check_subresource, cors_allows,
+};
+use crate::network::MAX_REDIRECTS;
 
 /// How long one request may take before it is failed, the same patience
 /// [`crate::network::fetch_cors`] gives a subresource.
@@ -33,6 +38,17 @@ pub type XhrId = u32;
 #[derive(Debug, Clone)]
 pub struct PendingRequest {
     pub id: XhrId,
+    /// Which document sent this request. The answer is delivered only
+    /// while that generation is still current, so a reply that arrives
+    /// after the page was left never reaches the next document.
+    pub generation: u64,
+    /// The document URL the request was scoped against. The request runs on
+    /// the tokio runtime, where the window thread's document state is not
+    /// visible, so the checks a redirect hop needs travel with the request.
+    pub page_url: String,
+    /// The document's Content Security Policy at `open` time, for the same
+    /// reason as [`Self::page_url`].
+    pub csp: Option<Csp>,
     pub method: String,
     /// The absolute URL, resolved and security-checked at `open` time.
     pub url: String,
@@ -44,6 +60,9 @@ pub struct PendingRequest {
 #[derive(Debug, Clone)]
 pub struct XhrResult {
     pub id: XhrId,
+    /// The generation of the document that sent the request; delivery
+    /// drops an answer whose generation is no longer current.
+    pub generation: u64,
     /// Whether a response arrived at all. An HTTP error status is still a
     /// response: XHR reports 404 through `onload`, and only a network failure
     /// goes to `onerror`.
@@ -101,11 +120,29 @@ thread_local! {
     static HANDLES: RefCell<Vec<(XhrId, JsObject)>> = RefCell::new(Vec::new());
     /// The document URL, for resolving relative URLs and scoping the request.
     static PAGE_URL: RefCell<String> = const { RefCell::new(String::new()) };
+    /// The document's Content Security Policy, so a request is checked
+    /// against `connect-src` before it is sent.
+    static PAGE_CSP: RefCell<Option<Csp>> = const { RefCell::new(None) };
+    /// Which document the requests in this thread belong to. [`reset`]
+    /// bumps it, so an answer taken out of the previous document's
+    /// tables — a request already handed to the tokio runtime — can be
+    /// told apart from the new document's.
+    static GENERATION: RefCell<u64> = const { RefCell::new(0) };
 }
 
 /// Tell the bindings which document is running.
 pub fn set_page_url(url: &str) {
     PAGE_URL.with(|page| *page.borrow_mut() = url.to_string());
+}
+
+/// Tell the bindings the document's Content Security Policy.
+pub fn set_page_csp(csp: Option<&Csp>) {
+    PAGE_CSP.with(|page| *page.borrow_mut() = csp.cloned());
+}
+
+/// Which document the pending requests belong to.
+pub fn current_generation() -> u64 {
+    GENERATION.with(|generation| *generation.borrow())
 }
 
 /// Take the requests a script has asked to send.
@@ -114,12 +151,18 @@ pub fn take_pending() -> Vec<PendingRequest> {
 }
 
 /// Forget every request, as leaving a page does.
+///
+/// The generation goes up, so answers that were already on their way
+/// are dropped on delivery instead of firing on the next document. The
+/// id counter is deliberately not reset: ids keep climbing, so a stale
+/// handle from the old document cannot collide with the new document's
+/// first request.
 pub fn reset() {
     STATES.with(|states| states.borrow_mut().clear());
     PENDING.with(|pending| pending.borrow_mut().clear());
     CANCELLED.with(|cancelled| cancelled.borrow_mut().clear());
     HANDLES.with(|handles| handles.borrow_mut().clear());
-    NEXT_ID.with(|next| *next.borrow_mut() = 1);
+    GENERATION.with(|generation| *generation.borrow_mut() += 1);
 }
 
 fn with_state<R>(id: XhrId, f: impl FnOnce(&mut XhrState) -> R) -> Option<R> {
@@ -139,16 +182,45 @@ fn is_absolute(url: &str) -> bool {
         || url.starts_with(crate::network::INTERNAL_SCHEME)
 }
 
+/// Whether a header belongs to the browser, not to the page's script.
+///
+/// The Fetch standard's forbidden header names: a script may not set them
+/// on a request the browser makes, so they are ignored here instead of
+/// being sent. `Sec-*` covers the whole security-header family.
+fn is_forbidden_header(name: &str) -> bool {
+    let lowered = name.to_ascii_lowercase();
+    matches!(
+        lowered.as_str(),
+        "cookie" | "user-agent" | "host" | "origin" | "referer"
+    ) || lowered.starts_with("sec-")
+}
+
 /// Whether this document may fetch this URL, and what URL to fetch instead.
 ///
-/// The same rules the rest of the network layer applies: no internal pages,
-/// and no plaintext request from a secure document.
+/// The same rules the rest of the network layer applies, in one place: the
+/// page's CSP (`connect-src`), mixed content, and the refusal of internal
+/// pages and non-HTTP schemes. A page with no policy of its own — a test
+/// harness, for instance — gets the empty default, which allows everything.
 fn scope_url(page_url: &str, requested: &str) -> Result<String, String> {
     if !is_absolute(requested) && page_url.is_empty() {
         return Err("SyntaxError: a relative URL needs a document to resolve against".to_string());
     }
     let resolved = crate::network::resolve_url(page_url, requested);
+    let csp = PAGE_CSP.with(|page| page.borrow().clone().unwrap_or_default());
+    check_url(page_url, &csp, requested, &resolved)
+}
 
+/// Every rule a URL an XHR request may reach has to pass.
+///
+/// Run against the URL the page asked for, and against every hop of a
+/// redirect: XHR does not let the HTTP client follow redirects on its own,
+/// because a hop the page never asked for must not pass unexamined.
+fn check_url(
+    page_url: &str,
+    csp: &Csp,
+    requested: &str,
+    resolved: &str,
+) -> Result<String, String> {
     if resolved.starts_with(crate::network::INTERNAL_SCHEME) {
         return Err(format!(
             "SecurityError: {} is not a URL this document may fetch",
@@ -157,19 +229,18 @@ fn scope_url(page_url: &str, requested: &str) -> Result<String, String> {
     }
     // Only http and https cross the network from here; `data:` and anything
     // else is refused rather than given to the HTTP client.
-    if crate::network::security::Origin::parse(&resolved).is_none() {
+    if crate::network::security::Origin::parse(resolved).is_none() {
         return Err(format!(
             "SecurityError: {} is not a URL this document may fetch",
             requested
         ));
     }
 
-    match check_mixed_content(page_url, &resolved, ResourceKind::Script) {
-        MixedContent::Allowed => Ok(resolved),
-        MixedContent::Upgrade(upgraded) => Ok(upgraded),
-        MixedContent::Blocked => Err(format!(
-            "SecurityError: {} was blocked as mixed content",
-            requested
+    match check_subresource(page_url, csp, resolved, ResourceKind::Fetch) {
+        SubresourceDecision::Load(url) => Ok(url),
+        SubresourceDecision::Block(reason) => Err(format!(
+            "SecurityError: {} was blocked: {}",
+            requested, reason
         )),
     }
 }
@@ -335,6 +406,17 @@ fn build_handle(context: &mut Context, id: XhrId) -> JsObject {
                 }
                 let name = text(args.first());
                 let value = text(args.get(1));
+                // Headers the browser sets for the page itself are not the
+                // script's to set: a page cannot smuggle a Cookie, a spoofed
+                // User-Agent, or a forged Origin through XHR. The Fetch
+                // standard makes these forbidden, and silently ignores the
+                // attempt rather than throwing.
+                if is_forbidden_header(&name) {
+                    log::debug!(
+                        "ignored a script's attempt to set the forbidden header {name:?}"
+                    );
+                    return Ok(JsValue::undefined());
+                }
                 with_state(id, |state| state.headers.push((name, value)));
                 Ok(JsValue::undefined())
             }),
@@ -369,6 +451,9 @@ fn build_handle(context: &mut Context, id: XhrId) -> JsObject {
                 PENDING.with(|pending| {
                     pending.borrow_mut().push(PendingRequest {
                         id,
+                        generation: current_generation(),
+                        page_url: PAGE_URL.with(|page| page.borrow().clone()),
+                        csp: PAGE_CSP.with(|page| page.borrow().clone()),
                         method,
                         url,
                         headers,
@@ -421,7 +506,17 @@ fn build_handle(context: &mut Context, id: XhrId) -> JsObject {
 /// The state is recorded first, so a handler that reads `status` or
 /// `responseText` sees the finished request, then `onreadystatechange` and the
 /// load or error handler fire.
+///
+/// An answer for a request the previous document made is dropped: the page
+/// that asked for it is gone, and its handlers must not run against this one.
 pub fn deliver(context: &mut Context, result: &XhrResult) {
+    if result.generation != current_generation() {
+        log::debug!(
+            "dropping an XMLHttpRequest answer from a page generation this is not (id {})",
+            result.id
+        );
+        return;
+    }
     let cancelled = CANCELLED.with(|cancelled| cancelled.borrow().contains(&result.id));
     if cancelled {
         return;
@@ -493,79 +588,155 @@ fn xhr_id(this: &JsValue, ctx: &mut Context) -> Option<XhrId> {
 /// Runs on the runtime, never on the window thread: the answer reaches the
 /// page through the channel the window thread drains on its frame clock.
 pub async fn perform(request: PendingRequest, tx: std::sync::mpsc::Sender<XhrResult>) {
-    let client = crate::network::client_for(&request.url);
-    let method = reqwest::Method::from_bytes(request.method.as_bytes())
-        .unwrap_or(reqwest::Method::GET);
-    let mut builder = client.request(method, &request.url).timeout(REQUEST_TIMEOUT);
-    for (name, value) in &request.headers {
-        if let (Ok(name), Ok(value)) = (
-            reqwest::header::HeaderName::from_bytes(name.as_bytes()),
-            reqwest::header::HeaderValue::from_str(value),
-        ) {
-            builder = builder.header(name, value);
-        }
-    }
-    if let Some(body) = &request.body {
-        builder = builder.body(body.clone());
-    }
-
-    let result = match builder.send().await {
-        Ok(response) => {
-            let status = response.status().as_u16();
-            let headers = response.headers();
-            // `getAllResponseHeaders` hides the forbidden names, `Set-Cookie`
-            // among them: a page reads its own cookies through the jar.
-            let header_text = headers
-                .iter()
-                .filter(|(name, _)| name.as_str() != "set-cookie")
-                .filter_map(|(name, value)| {
-                    Some(format!("{}: {}\r\n", name.as_str(), value.to_str().ok()?))
-                })
-                .collect::<String>();
-            let content_type = headers
-                .get(reqwest::header::CONTENT_TYPE)
-                .and_then(|value| value.to_str().ok())
-                .map(|value| value.to_string());
-            match response.bytes().await {
-                Ok(bytes) => {
-                    let (text, _encoding) =
-                        crate::network::decode_body(&bytes, content_type.as_deref());
-                    XhrResult {
-                        id: request.id,
-                        ok: true,
-                        status,
-                        headers: header_text,
-                        text,
-                    }
-                }
-                Err(error) => {
-                    log::warn!("reading the XMLHttpRequest body failed: {error}");
-                    XhrResult {
-                        id: request.id,
-                        ok: false,
-                        status,
-                        headers: header_text,
-                        text: String::new(),
-                    }
-                }
-            }
-        }
-        Err(error) => {
-            log::warn!("XMLHttpRequest to {} failed: {error}", request.url);
-            XhrResult {
-                id: request.id,
-                ok: false,
-                status: 0,
-                headers: String::new(),
-                text: String::new(),
-            }
-        }
-    };
-
+    let result = fetch_with_scopes(request).await;
     // A response may have carried `Set-Cookie`; the jar is process-wide and
     // persists on the same trigger as a page load.
     crate::network::save_cookies();
     let _ = tx.send(result);
+}
+
+/// The fetch itself: every hop scoped, the answer gated by CORS.
+///
+/// Redirects are walked here rather than by the HTTP client, because a hop
+/// the page never asked for must not pass unexamined: each one goes through
+/// the same checks the document's own request did.
+async fn fetch_with_scopes(request: PendingRequest) -> XhrResult {
+    let id = request.id;
+    let generation = request.generation;
+    let default_csp = Csp::default();
+    let csp = request.csp.as_ref().unwrap_or(&default_csp);
+    let method = reqwest::Method::from_bytes(request.method.as_bytes())
+        .unwrap_or(reqwest::Method::GET);
+
+    // The first URL was already scoped when `open` ran; each redirect hop
+    // gets the same treatment here.
+    let mut url = request.url.clone();
+    let mut hops = 0usize;
+    let response = loop {
+        let client = crate::network::xhr_client_for(&url);
+        let mut builder = client.request(method.clone(), &url).timeout(REQUEST_TIMEOUT);
+        for (name, value) in &request.headers {
+            if let (Ok(name), Ok(value)) = (
+                reqwest::header::HeaderName::from_bytes(name.as_bytes()),
+                reqwest::header::HeaderValue::from_str(value),
+            ) {
+                builder = builder.header(name, value);
+            }
+        }
+        if let Some(body) = &request.body {
+            builder = builder.body(body.clone());
+        }
+
+        match builder.send().await {
+            Ok(response) => match redirect_target(&response) {
+                Some(location) => {
+                    hops += 1;
+                    if hops > MAX_REDIRECTS {
+                        return network_error(
+                            id,
+                            generation,
+                            &format!("{url} redirected more than {MAX_REDIRECTS} times"),
+                        );
+                    }
+                    let resolved = crate::network::resolve_url(&url, &location);
+                    match check_url(&request.page_url, csp, &location, &resolved) {
+                        Ok(next) => url = next,
+                        Err(message) => return network_error(id, generation, &message),
+                    }
+                }
+                None => break response,
+            },
+            Err(error) => {
+                return network_error(id, generation, &format!("{url} failed: {error}"));
+            }
+        }
+    };
+
+    let status = response.status().as_u16();
+    let headers = response.headers();
+
+    // A cross-origin answer the server did not agree to share is not
+    // readable: the page sees the network error it would see in a browser.
+    let allow_origin = headers
+        .get("access-control-allow-origin")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    if !cors_allows(&request.page_url, &url, allow_origin.as_deref()) {
+        return network_error(
+            id,
+            generation,
+            &format!("the answer from {url} was not shared with this origin"),
+        );
+    }
+
+    // `getAllResponseHeaders` hides the forbidden names, `Set-Cookie`
+    // among them: a page reads its own cookies through the jar.
+    let header_text = headers
+        .iter()
+        .filter(|(name, _)| name.as_str() != "set-cookie")
+        .filter_map(|(name, value)| {
+            Some(format!("{}: {}\r\n", name.as_str(), value.to_str().ok()?))
+        })
+        .collect::<String>();
+    let content_type = headers
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.to_string());
+    match response.bytes().await {
+        Ok(bytes) => {
+            let (text, _encoding) =
+                crate::network::decode_body(&bytes, content_type.as_deref());
+            XhrResult {
+                id,
+                generation,
+                ok: true,
+                status,
+                headers: header_text,
+                text,
+            }
+        }
+        Err(error) => {
+            log::warn!("reading the XMLHttpRequest body failed: {error}");
+            XhrResult {
+                id,
+                generation,
+                ok: false,
+                status,
+                headers: header_text,
+                text: String::new(),
+            }
+        }
+    }
+}
+
+/// Where a redirect response points, if it points anywhere.
+///
+/// Only the statuses the Fetch spec calls redirects count, and only with a
+/// `Location` header: any other 3xx is an answer like any other status.
+fn redirect_target(response: &reqwest::Response) -> Option<String> {
+    let status = response.status().as_u16();
+    if !matches!(status, 301 | 302 | 303 | 307 | 308) {
+        return None;
+    }
+    response
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string)
+}
+
+/// What the page sees when a request never produced a usable answer: a
+/// network error, status 0, nothing readable — as in a browser.
+fn network_error(id: XhrId, generation: u64, reason: &str) -> XhrResult {
+    log::warn!("XMLHttpRequest failed: {reason}");
+    XhrResult {
+        id,
+        generation,
+        ok: false,
+        status: 0,
+        headers: String::new(),
+        text: String::new(),
+    }
 }
 
 #[cfg(test)]
@@ -722,6 +893,7 @@ mod tests {
         let id = take_pending()[0].id;
         page.deliver_xhr_result(&XhrResult {
             id,
+            generation: current_generation(),
             ok: true,
             status: 200,
             headers: "content-type: text/plain\r\n".to_string(),
@@ -750,6 +922,7 @@ mod tests {
         });
         page.deliver_xhr_result(&XhrResult {
             id,
+            generation: current_generation(),
             ok: true,
             status: 200,
             headers: String::new(),
@@ -763,6 +936,7 @@ mod tests {
         let mut page = page_at("https://example.test/", "");
         page.deliver_xhr_result(&XhrResult {
             id: 404,
+            generation: current_generation(),
             ok: true,
             status: 200,
             headers: String::new(),
@@ -809,10 +983,13 @@ mod tests {
         perform(
             PendingRequest {
                 id: 1,
+                generation: current_generation(),
                 method: "GET".to_string(),
                 url: format!("http://{addr}/"),
                 headers: vec![("x-test".to_string(), "1".to_string())],
                 body: None,
+                page_url: format!("http://{addr}/"),
+                csp: None,
             },
             tx,
         )
@@ -827,5 +1004,288 @@ mod tests {
         let request_text = server.await.expect("server task");
         assert!(request_text.starts_with("GET /"));
         assert!(request_text.to_ascii_lowercase().contains("x-test: 1"));
+    }
+
+    #[test]
+    fn a_script_cannot_set_the_headers_browsers_reserve() {
+        let page = page_at(
+            "https://example.test/",
+            "var xhr = new XMLHttpRequest();
+             xhr.open('GET', 'https://example.test/x');
+             xhr.setRequestHeader('Cookie', 'secret=1');
+             xhr.setRequestHeader('User-Agent', 'not-a-browser');
+             xhr.setRequestHeader('Referer', 'https://elsewhere.test/');
+             xhr.setRequestHeader('Origin', 'https://elsewhere.test');
+             xhr.setRequestHeader('Sec-WebSocket-Key', 'whatever');
+             xhr.setRequestHeader('X-Test', '1');
+             xhr.send();
+             document.getElementById('out').setAttribute('data-ok', 'yes');",
+        );
+        // The forbidden attempts are ignored, not thrown: the script runs
+        // to its end, and only its own header reaches the request.
+        assert_eq!(attribute(&page, "data-ok"), Some("yes".to_string()));
+        let pending = take_pending();
+        assert_eq!(
+            pending[0].headers,
+            vec![("X-Test".to_string(), "1".to_string())]
+        );
+    }
+
+    #[test]
+    fn a_connect_src_policy_blocks_a_fetch() {
+        reset();
+        set_page_url("https://example.test/");
+        let mut page = Page::new(
+            "<html><body><div id='out'></div></body></html>",
+            "",
+            800.0,
+            600.0,
+        );
+        page.page_url = "https://example.test/".to_string();
+        // The policy travels with the document: `make_active` copies it into
+        // the XHR scope before any script runs.
+        page.csp = Csp::parse(&["connect-src 'none'".to_string()]);
+        page.eval_script(
+            "try { var xhr = new XMLHttpRequest(); xhr.open('GET', 'https://example.test/x');
+             document.getElementById('out').setAttribute('data-r', 'no throw'); }
+             catch (e) { document.getElementById('out').setAttribute('data-r', 'threw'); }",
+        );
+        assert_eq!(attribute(&page, "data-r"), Some("threw".to_string()));
+        set_page_csp(None);
+    }
+
+    #[test]
+    fn an_answer_from_a_previous_page_generation_is_dropped() {
+        // The generation this thread had before the page below was set up.
+        let previous = current_generation();
+        let mut page = page_at(
+            "https://example.test/",
+            "var xhr = new XMLHttpRequest();
+             xhr.open('GET', 'https://example.test/x');
+             xhr.onload = function () {
+                 document.getElementById('out').setAttribute('data-said', 'load');
+             };
+             xhr.send();",
+        );
+        let pending = take_pending();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].generation, current_generation());
+        assert_ne!(pending[0].generation, previous);
+
+        // An answer that was already on its way when the page was left
+        // carries the old generation: delivery must drop it, not fire it
+        // against this document.
+        page.deliver_xhr_result(&XhrResult {
+            id: pending[0].id,
+            generation: previous,
+            ok: true,
+            status: 200,
+            headers: String::new(),
+            text: "stale".to_string(),
+        });
+        assert_eq!(attribute(&page, "data-said"), None);
+
+        // The drop was the generation, not a missing handle: the current
+        // generation still gets through.
+        page.deliver_xhr_result(&XhrResult {
+            id: pending[0].id,
+            generation: current_generation(),
+            ok: true,
+            status: 200,
+            headers: String::new(),
+            text: "fresh".to_string(),
+        });
+        assert_eq!(attribute(&page, "data-said"), Some("load".to_string()));
+    }
+
+    #[test]
+    fn xhr_ids_keep_climbing_across_pages() {
+        page_at(
+            "https://example.test/",
+            "var xhr = new XMLHttpRequest();
+             xhr.open('GET', 'https://example.test/x');
+             xhr.send();",
+        );
+        let first = take_pending()[0].id;
+
+        page_at(
+            "https://example.test/",
+            "var xhr = new XMLHttpRequest();
+             xhr.open('GET', 'https://example.test/y');
+             xhr.send();",
+        );
+        let second = take_pending()[0].id;
+
+        // `reset` deliberately leaves the id counter alone: a stale handle
+        // from the previous document cannot collide with this one's first
+        // request.
+        assert!(second > first);
+    }
+
+    /// One request served once: the request text comes back for inspection.
+    async fn serve_once(listener: tokio::net::TcpListener, extra_headers: &str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (mut socket, _) = listener.accept().await.expect("accept");
+        let mut request = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            let n = socket.read(&mut chunk).await.expect("read");
+            if n == 0 {
+                break;
+            }
+            request.extend_from_slice(&chunk[..n]);
+            if request.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        let body = b"the answer";
+        let response = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\n{extra_headers}content-length: {}\r\n\r\n",
+            body.len()
+        );
+        socket.write_all(response.as_bytes()).await.expect("write");
+        socket.write_all(body).await.expect("write");
+        socket.flush().await.expect("flush");
+        String::from_utf8_lossy(&request).into_owned()
+    }
+
+    #[tokio::test]
+    async fn a_cross_origin_answer_is_readable_only_when_shared() {
+        let shared = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let quiet = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let shared_addr = shared.local_addr().expect("local address");
+        let quiet_addr = quiet.local_addr().expect("local address");
+
+        // The shared server also sets a cookie: `getAllResponseHeaders`
+        // must not expose it.
+        let shared_server = tokio::spawn(serve_once(
+            shared,
+            "access-control-allow-origin: *\r\nset-cookie: session=abc; path=/\r\n",
+        ));
+        let quiet_server = tokio::spawn(serve_once(quiet, ""));
+
+        let page_url = "http://example.test/";
+        let (tx, rx) = std::sync::mpsc::channel();
+        perform(
+            PendingRequest {
+                id: 1,
+                generation: current_generation(),
+                method: "GET".to_string(),
+                url: format!("http://{shared_addr}/"),
+                headers: vec![],
+                body: None,
+                page_url: page_url.to_string(),
+                csp: None,
+            },
+            tx,
+        )
+        .await;
+        let result = rx.try_recv().expect("a result");
+        assert!(result.ok);
+        assert_eq!(result.status, 200);
+        assert_eq!(result.text, "the answer");
+        assert!(result.headers.to_ascii_lowercase().contains("content-type"));
+        assert!(
+            !result.headers.to_ascii_lowercase().contains("set-cookie"),
+            "Set-Cookie must stay out of getAllResponseHeaders"
+        );
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        perform(
+            PendingRequest {
+                id: 2,
+                generation: current_generation(),
+                method: "GET".to_string(),
+                url: format!("http://{quiet_addr}/"),
+                headers: vec![],
+                body: None,
+                page_url: page_url.to_string(),
+                csp: None,
+            },
+            tx,
+        )
+        .await;
+        let result = rx.try_recv().expect("a result");
+        assert!(
+            !result.ok,
+            "a cross-origin answer without a share header is a network error"
+        );
+        assert_eq!(result.status, 0);
+        assert_eq!(result.text, "");
+
+        shared_server.await.expect("shared server");
+        quiet_server.await.expect("quiet server");
+    }
+
+    #[tokio::test]
+    async fn a_redirect_hop_must_pass_the_page_policy() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let first = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let second = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let first_addr = first.local_addr().expect("local address");
+        let second_addr = second.local_addr().expect("local address");
+
+        // The first server points at the second, which would answer with
+        // `*` if it were ever reached. `connect-src 'self'` names only the
+        // first server's origin, so the hop must be refused before it gets
+        // there — a hop the page never asked for must not pass unexamined.
+        let redirect_server = tokio::spawn(async move {
+            let (mut socket, _) = first.accept().await.expect("accept");
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                let n = socket.read(&mut chunk).await.expect("read");
+                if n == 0 {
+                    break;
+                }
+                request.extend_from_slice(&chunk[..n]);
+                if request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let response = format!(
+                "HTTP/1.1 302 Found\r\nlocation: http://{second_addr}/leak\r\ncontent-length: 0\r\n\r\n"
+            );
+            socket.write_all(response.as_bytes()).await.expect("write");
+            socket.flush().await.expect("flush");
+        });
+        // Deliberately not awaited: if the hop had been followed, this
+        // server's answer would have come back `ok`, and the assertion
+        // below would have failed.
+        tokio::spawn(serve_once(second, "access-control-allow-origin: *\r\n"));
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        perform(
+            PendingRequest {
+                id: 1,
+                generation: current_generation(),
+                method: "GET".to_string(),
+                url: format!("http://{first_addr}/start"),
+                headers: vec![],
+                body: None,
+                page_url: format!("http://{first_addr}/"),
+                csp: Some(Csp::parse(&["connect-src 'self'".to_string()])),
+            },
+            tx,
+        )
+        .await;
+        let result = rx.try_recv().expect("a result");
+        assert!(
+            !result.ok,
+            "a redirect out of connect-src must not be followed"
+        );
+        assert_eq!(result.status, 0);
+
+        redirect_server.await.expect("redirect server");
     }
 }

@@ -623,7 +623,7 @@ fn browser_default_headers() -> reqwest::header::HeaderMap {
 }
 
 /// How many redirects to follow before giving up.
-const MAX_REDIRECTS: usize = 10;
+pub const MAX_REDIRECTS: usize = 10;
 
 /// The cookie jar shared by every request.
 ///
@@ -698,6 +698,45 @@ pub fn client_for(url: &str) -> &'static reqwest::Client {
             &INSECURE_CLIENT
         }
         _ => &HTTP_CLIENT,
+    }
+}
+
+/// The client XMLHttpRequest uses: same session as [`HTTP_CLIENT`] — same
+/// cookies, same default headers, same user agent — but it does not follow
+/// redirects on its own.
+///
+/// XHR has to apply its scope checks (CSP `connect-src`, mixed content) to
+/// every redirect hop, including the 3xx's own `Location`, which a client
+/// that follows redirects internally does not allow. The 3xx comes back
+/// instead, and [`crate::js::xhr`] walks the hops itself.
+static XHR_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .default_headers(browser_default_headers())
+        .cookie_provider(COOKIE_JAR.clone())
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("Failed to build the XMLHttpRequest HTTP client")
+});
+
+/// [`XHR_CLIENT`], for hosts the user has granted a certificate exception to.
+static XHR_INSECURE_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .default_headers(browser_default_headers())
+        .cookie_provider(COOKIE_JAR.clone())
+        .redirect(reqwest::redirect::Policy::none())
+        .danger_accept_invalid_certs(true)
+        .build()
+        .expect("Failed to build the certificate-exception XMLHttpRequest client")
+});
+
+/// The XMLHttpRequest client for this URL: the same choice [`client_for`]
+/// makes between the verifying one and the certificate-exception one.
+pub fn xhr_client_for(url: &str) -> &'static reqwest::Client {
+    match security::host_of(url) {
+        Some(host) if security::has_cert_exception(&host) => &XHR_INSECURE_CLIENT,
+        _ => &XHR_CLIENT,
     }
 }
 

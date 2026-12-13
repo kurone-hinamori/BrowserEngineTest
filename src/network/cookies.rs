@@ -101,13 +101,47 @@ impl CookieJar {
     }
 
     /// Add a cookie by hand, as a `Set-Cookie` header would.
+    ///
+    /// This is also the path a page's `document.cookie = ...` takes, so two
+    /// rules of the storage model (RFC 6265 §5.3) apply on top of the plain
+    /// insert: the `HttpOnly` attribute on the incoming string is ignored —
+    /// a cookie marked HttpOnly is one script cannot read back, and
+    /// honouring the flag would let a page write a cookie into a hole it
+    /// cannot see — and an HttpOnly cookie the jar already holds is never
+    /// replaced, because those are the site's to set and script's not to
+    /// touch. Only a *response* may replace one; the store's own check
+    /// covers non-http request URIs, not a script write over https.
     pub fn add_cookie_str(&self, cookie: &str, url: &Url) {
-        let parsed = cookie::Cookie::parse(cookie.to_string())
-            .ok()
-            .into_iter()
-            .map(|c| c.into_owned());
+        let Ok(parsed) = cookie::Cookie::parse(cookie.to_string()) else {
+            return;
+        };
+        let mut parsed = parsed.into_owned();
+        if parsed.http_only().unwrap_or(false) {
+            parsed.set_http_only(None);
+        }
+
+        // Refuse to overwrite an HttpOnly cookie already in the jar. The
+        // key is derived exactly as `CookieStore::insert` derives it — the
+        // same domain (host-only or attribute), the same default-path rule,
+        // the same name — so this finds the cookie a response set.
+        if let Ok(scoped) = cookie_store::Cookie::try_from_raw_cookie(&parsed, url) {
+            if let (Some(domain), Ok(store)) = (scoped.domain.as_cow(), self.store.read()) {
+                let held = store
+                    .get_any(&domain, &scoped.path, parsed.name())
+                    .map(|held| held.http_only().unwrap_or(false))
+                    .unwrap_or(false);
+                if held {
+                    log::debug!(
+                        "ignoring a script write over the HttpOnly cookie `{}`",
+                        parsed.name()
+                    );
+                    return;
+                }
+            }
+        }
+
         if let Ok(mut store) = self.store.write() {
-            store.store_response_cookies(parsed, url);
+            store.store_response_cookies(std::iter::once(parsed), url);
             self.revision.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -348,6 +382,54 @@ mod tests {
     fn document_cookie_of_an_empty_jar_is_empty() {
         let jar = CookieJar::default();
         assert_eq!(jar.document_cookie(&url("https://example.com/")), "");
+    }
+
+    #[test]
+    fn a_script_write_ignores_the_httponly_attribute_it_claims() {
+        let jar = CookieJar::default();
+        // `document.cookie` is the only way to reach `add_cookie_str`, and a
+        // cookie marked HttpOnly is one script cannot read back — so the
+        // attribute is dropped rather than honoured, and the cookie lands
+        // where script can see it instead of in a hole it cannot.
+        jar.add_cookie_str("mine=1; HttpOnly; Path=/", &url("https://example.com/"));
+
+        assert_eq!(sent(&jar, "https://example.com/"), "mine=1");
+        assert_eq!(jar.document_cookie(&url("https://example.com/")), "mine=1");
+    }
+
+    #[test]
+    fn a_script_write_cannot_replace_an_httponly_cookie() {
+        let jar = CookieJar::default();
+        // The site set this one; only a response may replace it.
+        set(&jar, "secret=1; HttpOnly; Path=/", "https://example.com/");
+
+        jar.add_cookie_str(
+            "secret=hijacked; HttpOnly; Path=/",
+            &url("https://example.com/"),
+        );
+        jar.add_cookie_str("secret=hijacked; Path=/", &url("https://example.com/"));
+
+        // The request still carries the site's value, and script still cannot
+        // see it — the write was refused, not merely out of sight.
+        assert_eq!(sent(&jar, "https://example.com/"), "secret=1");
+        assert_eq!(jar.document_cookie(&url("https://example.com/")), "");
+    }
+
+    #[test]
+    fn a_script_write_still_replaces_an_ordinary_cookie() {
+        let jar = CookieJar::default();
+        set(&jar, "visible=1; Path=/", "https://example.com/");
+
+        // An ordinary cookie is script's to replace — even when the
+        // replacement claims HttpOnly, which is ignored rather than honoured,
+        // so the replaced cookie does not become unreadable.
+        jar.add_cookie_str(
+            "visible=2; HttpOnly; Path=/",
+            &url("https://example.com/"),
+        );
+
+        assert_eq!(sent(&jar, "https://example.com/"), "visible=2");
+        assert_eq!(jar.document_cookie(&url("https://example.com/")), "visible=2");
     }
 
     #[test]
