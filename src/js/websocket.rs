@@ -84,6 +84,10 @@ fn ready_state(id: SocketId) -> ReadyState {
 }
 
 /// Forget every socket, as leaving a page does.
+///
+/// The document URL goes with it: the next document's inline scripts run
+/// inside `Page::new`, and a socket they ask for must be checked against
+/// the new document's site, not the outgoing one's.
 pub fn reset() {
     REQUESTED.with(|queue| queue.borrow_mut().clear());
     OUTGOING.with(|queue| queue.borrow_mut().clear());
@@ -91,6 +95,7 @@ pub fn reset() {
     STATES.with(|states| states.borrow_mut().clear());
     HANDLES.with(|handles| handles.borrow_mut().clear());
     NEXT_ID.with(|next| *next.borrow_mut() = 1);
+    PAGE_URL.with(|page| page.borrow_mut().clear());
 }
 
 fn text(value: Option<&JsValue>) -> String {

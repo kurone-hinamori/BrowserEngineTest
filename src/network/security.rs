@@ -192,13 +192,15 @@ pub fn upgrade_to_https(url: &str) -> String {
 /// Whether a cross-origin response may be used, per its CORS headers.
 ///
 /// `allow_origin` is the response's `Access-Control-Allow-Origin`. A same-origin
-/// response never needs one; a cross-origin response needs `*` or this exact
-/// origin, and anything else — including no header at all — means the server
-/// did not agree to share it.
+/// response never needs one and stays readable; a cross-origin response must
+/// name this exact origin, and anything else — including `*` and no header at
+/// all — means the server did not agree to share it.
 ///
-/// Simplification: requests are treated as anonymous, so `*` is accepted. A
-/// browser rejects `*` for a credentialed request, but every CORS-mode fetch
-/// here is for a font, which browsers fetch anonymously too.
+/// `*` is refused because every request that reaches this check carries
+/// credentials: all the HTTP clients here hold the shared cookie jar, so a
+/// cross-origin answer read through them may include cookies of the server's.
+/// A browser rejects `*` for exactly that reason (the response would be shared
+/// with every origin, credentials or not), and so do we.
 pub fn cors_allows(page_url: &str, resource_url: &str, allow_origin: Option<&str>) -> bool {
     if same_origin(page_url, resource_url) {
         return true;
@@ -207,7 +209,6 @@ pub fn cors_allows(page_url: &str, resource_url: &str, allow_origin: Option<&str
         return false;
     };
     match allow_origin.map(str::trim) {
-        Some("*") => true,
         Some(value) => Origin::parse(value).is_some_and(|allowed| allowed == page),
         None => false,
     }
@@ -745,11 +746,17 @@ mod tests {
     }
 
     #[test]
-    fn a_wildcard_or_a_matching_origin_allows_the_response() {
+    fn a_matching_origin_allows_the_response_but_a_wildcard_does_not() {
         let page = "https://example.com/page";
         let font = "https://cdn.other.com/font.woff";
-        assert!(cors_allows(page, font, Some("*")));
+        // The request carries the cookie jar, so only a response that names
+        // this origin may be read — `*` shares with everyone, credentials or
+        // not, and a browser refuses it for a credentialed request.
         assert!(cors_allows(page, font, Some("https://example.com")));
+        assert!(
+            !cors_allows(page, font, Some("*")),
+            "a wildcard does not name us, and the request carries cookies"
+        );
         assert!(
             !cors_allows(page, font, Some("https://evil.com")),
             "a header naming someone else does not allow us"

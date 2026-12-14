@@ -745,7 +745,8 @@ pub fn xhr_client_for(url: &str) -> &'static reqwest::Client {
 /// Sends the document's `Origin` and refuses a cross-origin response the server
 /// did not agree to share. A font is the case that matters here: browsers fetch
 /// them in CORS mode precisely so a site cannot quietly read a font file it was
-/// not given permission to.
+/// not given permission to. The request also carries the shared cookie jar, so
+/// the response must name this document's origin exactly — `*` is not enough.
 pub async fn fetch_cors(
     url: &str,
     document_url: &str,

@@ -31,6 +31,11 @@ struct Timer {
     /// `Some` for `setInterval`: the callback runs again every interval.
     interval: Option<Duration>,
     args: Vec<JsValue>,
+    /// Which document scheduled this timer. Carried onto the [`TimerEvent`]
+    /// at take time, so an embedded document's timer — scheduled while the
+    /// window thread had moved the generation aside for the frame's own
+    /// document — is told apart from the parent's and dropped on delivery.
+    generation: u64,
 }
 
 thread_local! {
@@ -50,6 +55,27 @@ thread_local! {
 /// Which document the scheduled timers belong to.
 pub fn current_generation() -> u64 {
     GENERATION.with(|generation| *generation.borrow())
+}
+
+/// Move the generation aside for another document's construction and return
+/// the value it had, so the caller can restore it afterwards with
+/// [`set_generation`].
+///
+/// Embedded documents are built while the window thread is still running the
+/// parent's frame loop: timers their inline scripts schedule must belong to
+/// the frame's own generation, not the parent's, or the parent's frame loop
+/// would deliver them in the parent's context.
+pub fn advance_generation() -> u64 {
+    GENERATION.with(|generation| {
+        let previous = *generation.borrow();
+        *generation.borrow_mut() += 1;
+        previous
+    })
+}
+
+/// Put the generation back after [`advance_generation`].
+pub fn set_generation(generation: u64) {
+    GENERATION.with(|current| *current.borrow_mut() = generation);
 }
 
 /// Forget every timer, as leaving a page does.
@@ -95,6 +121,7 @@ fn schedule(args: &[JsValue], repeating: bool) -> Result<JsValue, boa_engine::Js
         })?;
     let delay = Duration::from_secs_f64(delay_ms(args.get(1)) / 1000.0);
     let id = next_id();
+    let generation = current_generation();
     TIMERS.with(|timers| {
         timers.borrow_mut().push((
             id,
@@ -103,6 +130,7 @@ fn schedule(args: &[JsValue], repeating: bool) -> Result<JsValue, boa_engine::Js
                 due: Instant::now() + delay,
                 interval: repeating.then_some(delay),
                 args: args.iter().skip(2).cloned().collect(),
+                generation,
             },
         ))
     });
@@ -142,7 +170,11 @@ pub fn take_due(now: Instant) -> Vec<TimerEvent> {
             }
             let event = TimerEvent {
                 id,
-                generation: current_generation(),
+                // The generation the timer was scheduled under, not the one
+                // current at take time: an embedded document's timers carry
+                // the frame's generation, so the parent's frame loop drops
+                // them on delivery instead of running them in the parent.
+                generation: timer.generation,
                 callback: timer.callback.clone(),
                 args: timer.args.clone(),
             };
@@ -410,5 +442,40 @@ mod tests {
             second_id > first_id,
             "the new page's first timer id ({second_id}) must not restart below the old page's ({first_id})"
         );
+    }
+
+    #[test]
+    fn a_frames_timer_does_not_fire_in_the_parents_generation() {
+        // The parent document schedules its timer in its own generation.
+        let mut page = page_at(
+            "setTimeout(function () {
+                 document.getElementById('out').setAttribute('data-parent', 'yes');
+             }, 10);",
+        );
+
+        // The frame loop moves both generations aside while a frame is
+        // built, so whatever the frame's scripts schedule belongs to the
+        // frame's generation, not the parent's. The parent's generation
+        // goes back in place afterwards — the same bump-and-restore app.rs
+        // performs around `load_framed_document`.
+        let parent_generation = advance_generation();
+        page.eval_script(
+            "setTimeout(function () {
+                 document.getElementById('out').setAttribute('data-frame', 'yes');
+             }, 10);",
+        );
+        set_generation(parent_generation);
+
+        let due = take_due(Instant::now() + Duration::from_millis(20));
+        assert_eq!(due.len(), 2);
+        for event in due {
+            page.deliver_timer_callback(&event);
+        }
+
+        // The parent's own timer runs. The frame's — stamped with the
+        // generation the parent has already left — is dropped on delivery
+        // instead of running as if the parent had asked for it.
+        assert_eq!(attribute(&page, "data-parent"), Some("yes".to_string()));
+        assert_eq!(attribute(&page, "data-frame"), None);
     }
 }

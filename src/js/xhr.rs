@@ -145,6 +145,27 @@ pub fn current_generation() -> u64 {
     GENERATION.with(|generation| *generation.borrow())
 }
 
+/// Move the generation aside for another document's construction and return
+/// the value it had, so the caller can restore it afterwards with
+/// [`set_generation`].
+///
+/// Embedded documents are built while the window thread is still running the
+/// parent's frame loop: requests their inline scripts send must belong to the
+/// frame's own generation, not the parent's, or the answer would be delivered
+/// as if the parent had asked for it.
+pub fn advance_generation() -> u64 {
+    GENERATION.with(|generation| {
+        let previous = *generation.borrow();
+        *generation.borrow_mut() += 1;
+        previous
+    })
+}
+
+/// Put the generation back after [`advance_generation`].
+pub fn set_generation(generation: u64) {
+    GENERATION.with(|current| *current.borrow_mut() = generation);
+}
+
 /// Take the requests a script has asked to send.
 pub fn take_pending() -> Vec<PendingRequest> {
     PENDING.with(|pending| std::mem::take(&mut *pending.borrow_mut()))
@@ -157,11 +178,18 @@ pub fn take_pending() -> Vec<PendingRequest> {
 /// id counter is deliberately not reset: ids keep climbing, so a stale
 /// handle from the old document cannot collide with the new document's
 /// first request.
+///
+/// The document's URL and policy go with it: the next document's inline
+/// scripts run inside `Page::new`, before anything has stamped the new
+/// values, and a request they send must be scoped to the new document —
+/// not resolved or checked against the outgoing one.
 pub fn reset() {
     STATES.with(|states| states.borrow_mut().clear());
     PENDING.with(|pending| pending.borrow_mut().clear());
     CANCELLED.with(|cancelled| cancelled.borrow_mut().clear());
     HANDLES.with(|handles| handles.borrow_mut().clear());
+    PAGE_URL.with(|page| page.borrow_mut().clear());
+    PAGE_CSP.with(|page| *page.borrow_mut() = None);
     GENERATION.with(|generation| *generation.borrow_mut() += 1);
 }
 
@@ -657,6 +685,8 @@ async fn fetch_with_scopes(request: PendingRequest) -> XhrResult {
 
     // A cross-origin answer the server did not agree to share is not
     // readable: the page sees the network error it would see in a browser.
+    // The request carried the cookie jar, so the answer must name this
+    // origin exactly — `*` is refused, as in a browser.
     let allow_origin = headers
         .get("access-control-allow-origin")
         .and_then(|value| value.to_str().ok())
@@ -1099,6 +1129,95 @@ mod tests {
     }
 
     #[test]
+    fn a_new_documents_inline_script_runs_under_the_new_documents_own_scope() {
+        // The order app.rs follows when it loads a new document: reset
+        // everything the previous document left, then stamp the new
+        // document's URL and CSP *before* construction, and assign the URL
+        // onto the page struct only once construction has returned.
+        // Construction's Stage 1.5 runs the document's inline scripts, so
+        // they must see the new document's scope — not the old document's,
+        // not the empty one the reset leaves behind.
+        crate::js::timers::reset();
+        reset();
+        crate::js::websocket::reset();
+        crate::js::dom::set_page_url("");
+
+        let csp = Csp::parse(&["script-src 'unsafe-inline'; connect-src 'self'".to_string()]);
+        let new_url = "https://freshdoc.test/page.html";
+        set_page_url(new_url);
+        set_page_csp(Some(&csp));
+        crate::js::websocket::set_page_url(new_url);
+        crate::js::dom::set_page_url(new_url);
+
+        // Seed the shared cookie jar: one cookie for the new document's
+        // origin and one for somewhere else. The inline script's
+        // `document.cookie` must show only the first.
+        let jar = crate::network::cookie_jar();
+        jar.add_cookie_str(
+            "freshdoc_seen=yes; Path=/",
+            &reqwest::Url::parse(new_url).expect("a valid URL"),
+        );
+        jar.add_cookie_str(
+            "elsewhere_seen=no; Path=/",
+            &reqwest::Url::parse("https://elsewhere.test/").expect("a valid URL"),
+        );
+
+        let html = "<html><body><div id='out'></div>
+            <script>
+                var out = document.getElementById('out');
+                try {
+                    var xhr = new XMLHttpRequest();
+                    xhr.open('GET', 'api/data');
+                    xhr.send();
+                } catch (e) {
+                    out.setAttribute('data-same-blocked', 'yes');
+                }
+                try {
+                    var other = new XMLHttpRequest();
+                    other.open('GET', 'https://elsewhere.test/x');
+                    other.send();
+                } catch (e) {
+                    out.setAttribute('data-cross-blocked', 'yes');
+                }
+                out.setAttribute('data-cookie', document.cookie);
+            </script>
+            </body></html>";
+
+        let mut page = Page::new_with_csp(html, "", 800.0, 600.0, &csp);
+        // app.rs assigns the URL onto the page struct only after
+        // construction returns; the inline scripts have already run.
+        page.page_url = new_url.to_string();
+
+        // The inline XHR resolved against the *new* document's URL, and it
+        // went out carrying the new document's URL and CSP.
+        let pending = take_pending();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].page_url, new_url);
+        assert_eq!(pending[0].url, "https://freshdoc.test/api/data");
+        assert!(pending[0].csp.is_some());
+
+        // The new document's CSP governed the inline script's fetches: the
+        // same-origin connect was allowed, the cross-origin one was blocked
+        // at open(). Neither would happen under the empty default policy.
+        assert_eq!(attribute(&page, "data-same-blocked"), None);
+        assert_eq!(
+            attribute(&page, "data-cross-blocked"),
+            Some("yes".to_string())
+        );
+
+        // The cookie read saw the new document's jar scope only.
+        let cookie = attribute(&page, "data-cookie").unwrap_or_default();
+        assert!(
+            cookie.contains("freshdoc_seen=yes"),
+            "the inline script must see its own document's cookies, got: {cookie:?}"
+        );
+        assert!(
+            !cookie.contains("elsewhere_seen"),
+            "the inline script must not see another origin's cookies, got: {cookie:?}"
+        );
+    }
+
+    #[test]
     fn xhr_ids_keep_climbing_across_pages() {
         page_at(
             "https://example.test/",
@@ -1151,22 +1270,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_cross_origin_answer_is_readable_only_when_shared() {
-        let shared = tokio::net::TcpListener::bind("127.0.0.1:0")
+    async fn a_cross_origin_answer_is_readable_only_when_the_origin_is_named() {
+        let named = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let wildcard = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
         let quiet = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
-        let shared_addr = shared.local_addr().expect("local address");
+        let named_addr = named.local_addr().expect("local address");
+        let wildcard_addr = wildcard.local_addr().expect("local address");
         let quiet_addr = quiet.local_addr().expect("local address");
 
-        // The shared server also sets a cookie: `getAllResponseHeaders`
-        // must not expose it.
-        let shared_server = tokio::spawn(serve_once(
-            shared,
-            "access-control-allow-origin: *\r\nset-cookie: session=abc; path=/\r\n",
+        // The named server also sets a cookie: `getAllResponseHeaders`
+        // must not expose it. The wildcard server does too — the point is
+        // that the request carried the cookie jar, so `*` is not a share.
+        let named_server = tokio::spawn(serve_once(
+            named,
+            "access-control-allow-origin: http://example.test\r\nset-cookie: session=abc; path=/\r\n",
         ));
+        let wildcard_server =
+            tokio::spawn(serve_once(wildcard, "access-control-allow-origin: *\r\n"));
         let quiet_server = tokio::spawn(serve_once(quiet, ""));
 
         let page_url = "http://example.test/";
@@ -1176,7 +1302,7 @@ mod tests {
                 id: 1,
                 generation: current_generation(),
                 method: "GET".to_string(),
-                url: format!("http://{shared_addr}/"),
+                url: format!("http://{named_addr}/"),
                 headers: vec![],
                 body: None,
                 page_url: page_url.to_string(),
@@ -1201,6 +1327,29 @@ mod tests {
                 id: 2,
                 generation: current_generation(),
                 method: "GET".to_string(),
+                url: format!("http://{wildcard_addr}/"),
+                headers: vec![],
+                body: None,
+                page_url: page_url.to_string(),
+                csp: None,
+            },
+            tx,
+        )
+        .await;
+        let result = rx.try_recv().expect("a result");
+        assert!(
+            !result.ok,
+            "the request carried cookies, so a `*` share is a network error"
+        );
+        assert_eq!(result.status, 0);
+        assert_eq!(result.text, "");
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        perform(
+            PendingRequest {
+                id: 3,
+                generation: current_generation(),
+                method: "GET".to_string(),
                 url: format!("http://{quiet_addr}/"),
                 headers: vec![],
                 body: None,
@@ -1218,7 +1367,8 @@ mod tests {
         assert_eq!(result.status, 0);
         assert_eq!(result.text, "");
 
-        shared_server.await.expect("shared server");
+        named_server.await.expect("named server");
+        wildcard_server.await.expect("wildcard server");
         quiet_server.await.expect("quiet server");
     }
 

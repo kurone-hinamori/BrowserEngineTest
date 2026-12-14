@@ -1872,8 +1872,12 @@ impl ArutoApp {
         // The outgoing page owned every timer and request in flight. Reset
         // before the new document is built: its inline scripts run inside
         // `Page::new`, and nothing the old page scheduled may reach them.
+        // The document URL goes too, so nothing the new document's scripts
+        // read is scoped to the outgoing one.
         crate::js::timers::reset();
         crate::js::xhr::reset();
+        crate::js::websocket::reset();
+        crate::js::dom::set_page_url("");
 
         let mut new_page = crate::page::Page::new(html_source, css_source, w, h);
         let zoom = self.active_zoom();
@@ -2360,7 +2364,19 @@ impl ArutoApp {
                 if width < 1.0 || height < 1.0 {
                     continue;
                 }
-                let Some(mut framed) = Self::load_framed_document(&url, width, height).await else {
+                // The frame is built under its own generation of timers and
+                // requests: whatever its inline scripts schedule or send
+                // belongs to the frame's document, and the parent's frame
+                // loop drops them on delivery instead of running them as if
+                // the parent had asked. The parent's own generation goes back
+                // in place afterwards, so its pending timers survive the
+                // frame's construction.
+                let timers_generation = crate::js::timers::advance_generation();
+                let requests_generation = crate::js::xhr::advance_generation();
+                let built = Self::load_framed_document(&url, width, height).await;
+                crate::js::timers::set_generation(timers_generation);
+                crate::js::xhr::set_generation(requests_generation);
+                let Some(mut framed) = built else {
                     continue;
                 };
                 Self::load_frames(&mut framed, csp, depth + 1).await;
@@ -2396,6 +2412,17 @@ impl ArutoApp {
         let css = crate::network::fetch_external_css(&final_url, &html, &csp)
             .await
             .unwrap_or_else(|_| crate::network::extract_css(&html));
+
+        // Stamp the frame's URL and policy before it is built, as the top-level
+        // load does before building the page: inline scripts run inside
+        // `Page::new_with_csp` below, and a request or cookie read they make
+        // must be scoped to the frame — not the parent document that is
+        // building it. The page object's own `page_url` is assigned after
+        // construction returns, so these are the only scope the scripts see.
+        crate::js::xhr::set_page_url(&final_url);
+        crate::js::xhr::set_page_csp(Some(&csp));
+        crate::js::websocket::set_page_url(&final_url);
+        crate::js::dom::set_page_url(&final_url);
 
         let mut framed = crate::page::Page::new_with_csp(&html, &css, width, height, &csp);
         framed.page_url = final_url;
@@ -2681,8 +2708,23 @@ impl ArutoApp {
         // scheduled must not be delivered to the new one. (It used to be reset
         // in `close_page_sockets`, which runs only after this — too late: the
         // new page's scripts had already run against the old page's state.)
+        // The outgoing document's URL and policy are cleared with it.
         crate::js::timers::reset();
         crate::js::xhr::reset();
+        crate::js::websocket::reset();
+        crate::js::dom::set_page_url("");
+
+        // Stamp the incoming document's URL and policy before it is built:
+        // inline scripts run inside `Page::new_with_csp` below, and a request
+        // or cookie read they make must be scoped to this document — not the
+        // outgoing one, whose values the reset above just cleared. The page
+        // object's own `page_url` is assigned after construction returns, so
+        // these are the only scope the scripts see.
+        let incoming_url = base_url.unwrap_or("");
+        crate::js::xhr::set_page_url(incoming_url);
+        crate::js::xhr::set_page_csp(Some(csp));
+        crate::js::websocket::set_page_url(incoming_url);
+        crate::js::dom::set_page_url(incoming_url);
 
         let mut new_page = crate::page::Page::new_with_csp(html_source, css_source, w, h, csp);
         if let Some(url) = &base_url {
@@ -3420,9 +3462,12 @@ impl ArutoApp {
     pub fn create_new_tab(&mut self) -> crate::browser::tab::TabId {
         // The current page is being left for a blank one: its timers and
         // requests belong to the document that scheduled them, not to
-        // whatever shows next.
+        // whatever shows next. The document URL and policy go with it, so a
+        // blank page's scripts inherit nothing from the page being left.
         crate::js::timers::reset();
         crate::js::xhr::reset();
+        crate::js::websocket::reset();
+        crate::js::dom::set_page_url("");
         let id = self.tab_manager.create_tab();
         self.tab_manager.activate_tab(id);
         self.address_input.clear();
@@ -3446,6 +3491,8 @@ impl ArutoApp {
         if was_active {
             crate::js::timers::reset();
             crate::js::xhr::reset();
+            crate::js::websocket::reset();
+            crate::js::dom::set_page_url("");
         }
         if self.tab_manager.active_tab_id().is_none() {
             let new_id = self.tab_manager.create_tab();
@@ -4886,6 +4933,8 @@ impl ApplicationHandler for ArutoApp {
                                     if self.tab_manager.active_tab_id() != Some(tab_id) {
                                         crate::js::timers::reset();
                                         crate::js::xhr::reset();
+                                        crate::js::websocket::reset();
+                                        crate::js::dom::set_page_url("");
                                     }
                                     self.tab_manager.activate_tab(tab_id);
                                     if let Some(tab) = self.tab_manager.active_tab() {
@@ -5542,6 +5591,8 @@ impl ApplicationHandler for ArutoApp {
                                     if tabs[next_idx] != current {
                                         crate::js::timers::reset();
                                         crate::js::xhr::reset();
+                                        crate::js::websocket::reset();
+                                        crate::js::dom::set_page_url("");
                                     }
                                     self.tab_manager.activate_tab(tabs[next_idx]);
                                     if let Some(tab) = self.tab_manager.active_tab() {
