@@ -2417,15 +2417,16 @@ impl ArutoApp {
         // load does before building the page: inline scripts run inside
         // `Page::new_with_csp` below, and a request or cookie read they make
         // must be scoped to the frame — not the parent document that is
-        // building it. The page object's own `page_url` is assigned after
-        // construction returns, so these are the only scope the scripts see.
+        // building it. The same URL goes into the page object itself, so the
+        // `load` and `DOMContentLoaded` handlers fired at the end of
+        // construction run under the frame's URL too.
         crate::js::xhr::set_page_url(&final_url);
         crate::js::xhr::set_page_csp(Some(&csp));
         crate::js::websocket::set_page_url(&final_url);
         crate::js::dom::set_page_url(&final_url);
 
-        let mut framed = crate::page::Page::new_with_csp(&html, &css, width, height, &csp);
-        framed.page_url = final_url;
+        let mut framed =
+            crate::page::Page::new_with_csp(&html, &css, &final_url, width, height, &csp);
 
         let requests =
             framed.pending_image_requests(crate::layout::Rect::new(0.0, 0.0, width, height));
@@ -2717,19 +2718,18 @@ impl ArutoApp {
         // Stamp the incoming document's URL and policy before it is built:
         // inline scripts run inside `Page::new_with_csp` below, and a request
         // or cookie read they make must be scoped to this document — not the
-        // outgoing one, whose values the reset above just cleared. The page
-        // object's own `page_url` is assigned after construction returns, so
-        // these are the only scope the scripts see.
+        // outgoing one, whose values the reset above just cleared. The same
+        // URL goes into the page object itself, so the `load` and
+        // `DOMContentLoaded` handlers fired at the end of construction run
+        // under the new document's URL too.
         let incoming_url = base_url.unwrap_or("");
         crate::js::xhr::set_page_url(incoming_url);
         crate::js::xhr::set_page_csp(Some(csp));
         crate::js::websocket::set_page_url(incoming_url);
         crate::js::dom::set_page_url(incoming_url);
 
-        let mut new_page = crate::page::Page::new_with_csp(html_source, css_source, w, h, csp);
-        if let Some(url) = &base_url {
-            new_page.page_url = url.to_string();
-        }
+        let mut new_page =
+            crate::page::Page::new_with_csp(html_source, css_source, incoming_url, w, h, csp);
         // After the URL, because a sheet is matched to its `<link>` by href and
         // a relative one cannot be resolved without knowing where we are.
         if !style_sources.is_empty() {

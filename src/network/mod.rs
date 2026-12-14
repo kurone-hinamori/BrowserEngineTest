@@ -745,8 +745,11 @@ pub fn xhr_client_for(url: &str) -> &'static reqwest::Client {
 /// Sends the document's `Origin` and refuses a cross-origin response the server
 /// did not agree to share. A font is the case that matters here: browsers fetch
 /// them in CORS mode precisely so a site cannot quietly read a font file it was
-/// not given permission to. The request also carries the shared cookie jar, so
-/// the response must name this document's origin exactly — `*` is not enough.
+/// not given permission to. The gate is the anonymous one
+/// ([`security::cors_allows_anonymous`]): a browser's CORS-mode font fetch
+/// carries no credentials across the origin line, so a `*` answer is as good
+/// as an exact one. A credentialed request — an XHR, say — must be named
+/// exactly; see [`security::cors_allows`].
 pub async fn fetch_cors(
     url: &str,
     document_url: &str,
@@ -769,7 +772,7 @@ pub async fn fetch_cors(
         .map(|v| v.to_string());
     let final_url = response.url().to_string();
 
-    if !security::cors_allows(document_url, &final_url, allow_origin.as_deref()) {
+    if !security::cors_allows_anonymous(document_url, &final_url, allow_origin.as_deref()) {
         return Err(NetworkError::Blocked(format!(
             "{final_url} was refused by CORS (Access-Control-Allow-Origin: {})",
             allow_origin.as_deref().unwrap_or("absent")

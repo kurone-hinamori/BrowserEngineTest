@@ -189,7 +189,8 @@ pub fn upgrade_to_https(url: &str) -> String {
     }
 }
 
-/// Whether a cross-origin response may be used, per its CORS headers.
+/// Whether a cross-origin response may be used, per its CORS headers, for a
+/// request that carries credentials.
 ///
 /// `allow_origin` is the response's `Access-Control-Allow-Origin`. A same-origin
 /// response never needs one and stays readable; a cross-origin response must
@@ -200,7 +201,8 @@ pub fn upgrade_to_https(url: &str) -> String {
 /// credentials: all the HTTP clients here hold the shared cookie jar, so a
 /// cross-origin answer read through them may include cookies of the server's.
 /// A browser rejects `*` for exactly that reason (the response would be shared
-/// with every origin, credentials or not), and so do we.
+/// with every origin, credentials or not), and so do we. Requests that carry
+/// no credentials go through [`cors_allows_anonymous`], which accepts `*`.
 pub fn cors_allows(page_url: &str, resource_url: &str, allow_origin: Option<&str>) -> bool {
     if same_origin(page_url, resource_url) {
         return true;
@@ -209,6 +211,33 @@ pub fn cors_allows(page_url: &str, resource_url: &str, allow_origin: Option<&str
         return false;
     };
     match allow_origin.map(str::trim) {
+        Some(value) => Origin::parse(value).is_some_and(|allowed| allowed == page),
+        None => false,
+    }
+}
+
+/// Whether a cross-origin response may be used, per its CORS headers, for a
+/// request that carries no credentials.
+///
+/// The same rules as [`cors_allows`], except that `*` is accepted: a request
+/// with no credentials shares nothing with the server, so a wildcard answer
+/// gives away nothing it should not, and a browser accepts it for exactly such
+/// requests (a CORS-mode font fetch, for instance). An answer naming another
+/// origin still does not allow us, and no header at all still means the server
+/// did not agree to share.
+pub fn cors_allows_anonymous(
+    page_url: &str,
+    resource_url: &str,
+    allow_origin: Option<&str>,
+) -> bool {
+    if same_origin(page_url, resource_url) {
+        return true;
+    }
+    let Some(page) = Origin::parse(page_url) else {
+        return false;
+    };
+    match allow_origin.map(str::trim) {
+        Some(value) if value == "*" => true,
         Some(value) => Origin::parse(value).is_some_and(|allowed| allowed == page),
         None => false,
     }
@@ -764,6 +793,46 @@ mod tests {
         assert!(
             !cors_allows(page, font, Some("http://example.com")),
             "the scheme has to match too"
+        );
+    }
+
+    #[test]
+    fn an_anonymous_fetch_accepts_a_wildcard_and_an_exact_origin() {
+        let page = "https://example.com/page";
+        let font = "https://cdn.other.com/font.woff";
+        // A browser's CORS-mode font fetch carries no credentials across the
+        // origin line, so a `*` answer gives away nothing it should not and a
+        // browser accepts it; the anonymous gate does the same.
+        assert!(cors_allows_anonymous(page, font, Some("*")));
+        assert!(cors_allows_anonymous(page, font, Some("https://example.com")));
+        assert!(
+            !cors_allows_anonymous(page, font, None),
+            "no header at all still means the server did not agree to share"
+        );
+        assert!(
+            !cors_allows_anonymous(page, font, Some("https://evil.com")),
+            "a header naming someone else does not allow us"
+        );
+        assert!(
+            !cors_allows_anonymous(page, font, Some("http://example.com")),
+            "the scheme has to match too"
+        );
+    }
+
+    #[test]
+    fn a_credentialed_request_still_refuses_what_an_anonymous_one_accepts() {
+        // The two gates stay apart on purpose: an XHR carries the shared
+        // cookie jar, so only a response naming this origin exactly may be
+        // read, while an anonymous fetch takes the wildcard a browser would.
+        let page = "https://example.com/page";
+        let font = "https://cdn.other.com/font.woff";
+        assert!(
+            !cors_allows(page, font, Some("*")),
+            "a credentialed request must be named exactly"
+        );
+        assert!(
+            cors_allows_anonymous(page, font, Some("*")),
+            "an anonymous fetch accepts the same answer"
         );
     }
 

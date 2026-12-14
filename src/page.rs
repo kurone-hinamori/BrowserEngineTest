@@ -235,20 +235,28 @@ impl Page {
         Self::new_with_csp(
             html_source,
             css_source,
+            "",
             view_width,
             view_height,
             &crate::network::security::Csp::default(),
         )
     }
 
-    /// Build a page under the given Content-Security-Policy.
+    /// Build a page under the given Content-Security-Policy and document URL.
     ///
     /// The policy has to be known here rather than applied afterwards: this is
     /// where the document's inline scripts run, and refusing to run them is the
     /// most common thing a CSP is set up to do.
+    ///
+    /// The URL has to arrive here too. The pipeline ends by firing the
+    /// `DOMContentLoaded` and `load` events, and dispatching an event points
+    /// the engine's thread-locals at *this* page — so a handler registered by
+    /// an inline script would otherwise run under an empty URL, with no
+    /// cookies and no base to resolve a relative request against.
     pub fn new_with_csp(
         html_source: &str,
         css_source: &str,
+        page_url: &str,
         view_width: f32,
         view_height: f32,
         csp: &crate::network::security::Csp,
@@ -256,6 +264,7 @@ impl Page {
         Self::new_with_storage(
             html_source,
             css_source,
+            page_url,
             view_width,
             view_height,
             csp,
@@ -271,6 +280,7 @@ impl Page {
     pub fn new_with_storage(
         html_source: &str,
         css_source: &str,
+        page_url: &str,
         view_width: f32,
         view_height: f32,
         csp: &crate::network::security::Csp,
@@ -401,7 +411,7 @@ impl Page {
             layout_root,
             view_width,
             view_height,
-            page_url: String::new(),
+            page_url: page_url.to_string(),
             zoom: 1.0,
             image_cache: FxHashMap::default(),
             requested_images: rustc_hash::FxHashSet::default(),
@@ -3003,6 +3013,7 @@ mod tests {
         Page::new_with_csp(
             html,
             "",
+            "",
             800.0,
             600.0,
             &crate::network::security::Csp::parse(&policies),
@@ -3044,11 +3055,11 @@ mod tests {
         let with_nonce = "<html><body><div id='greeting'>before</div>\
              <script nonce='r4nd0m'>document.getElementById('greeting').textContent='after';</script>\
              </body></html>";
-        let page = Page::new_with_csp(with_nonce, "", 800.0, 600.0, &policy);
+        let page = Page::new_with_csp(with_nonce, "", "", 800.0, 600.0, &policy);
         assert_eq!(greeting(&page), "after");
 
         let wrong_nonce = with_nonce.replace("r4nd0m'>", "guessed'>");
-        let page = Page::new_with_csp(&wrong_nonce, "", 800.0, 600.0, &policy);
+        let page = Page::new_with_csp(&wrong_nonce, "", "", 800.0, 600.0, &policy);
         assert_eq!(greeting(&page), "before");
     }
 

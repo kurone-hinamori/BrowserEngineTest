@@ -1132,8 +1132,8 @@ mod tests {
     fn a_new_documents_inline_script_runs_under_the_new_documents_own_scope() {
         // The order app.rs follows when it loads a new document: reset
         // everything the previous document left, then stamp the new
-        // document's URL and CSP *before* construction, and assign the URL
-        // onto the page struct only once construction has returned.
+        // document's URL and CSP *before* construction, and pass the URL
+        // into the constructor as well.
         // Construction's Stage 1.5 runs the document's inline scripts, so
         // they must see the new document's scope — not the old document's,
         // not the empty one the reset leaves behind.
@@ -1183,10 +1183,7 @@ mod tests {
             </script>
             </body></html>";
 
-        let mut page = Page::new_with_csp(html, "", 800.0, 600.0, &csp);
-        // app.rs assigns the URL onto the page struct only after
-        // construction returns; the inline scripts have already run.
-        page.page_url = new_url.to_string();
+        let page = Page::new_with_csp(html, "", new_url, 800.0, 600.0, &csp);
 
         // The inline XHR resolved against the *new* document's URL, and it
         // went out carrying the new document's URL and CSP.
@@ -1215,6 +1212,115 @@ mod tests {
             !cookie.contains("elsewhere_seen"),
             "the inline script must not see another origin's cookies, got: {cookie:?}"
         );
+    }
+
+    #[test]
+    fn the_page_ready_handlers_see_the_new_documents_url() {
+        // The order app.rs follows when it loads a new document: reset
+        // everything the previous document left, stamp the new document's
+        // URL and CSP before construction, and pass the URL into the
+        // constructor. `fire_load_events` runs at the end of construction,
+        // and the handlers it fires must see the *new* document's scope —
+        // not the empty one the reset leaves behind.
+        crate::js::timers::reset();
+        reset();
+        crate::js::websocket::reset();
+        crate::js::dom::set_page_url("");
+
+        let csp = Csp::parse(&["script-src 'unsafe-inline'; connect-src 'self'".to_string()]);
+        let new_url = "https://loadhandler.test/page.html";
+        set_page_url(new_url);
+        set_page_csp(Some(&csp));
+        crate::js::websocket::set_page_url(new_url);
+        crate::js::dom::set_page_url(new_url);
+
+        // Seed the shared cookie jar: one cookie for the new document's
+        // origin and one for somewhere else. The handlers' `document.cookie`
+        // must show only the first.
+        let jar = crate::network::cookie_jar();
+        jar.add_cookie_str(
+            "load_seen=yes; Path=/",
+            &reqwest::Url::parse(new_url).expect("a valid URL"),
+        );
+        jar.add_cookie_str(
+            "elsewhere_seen=no; Path=/",
+            &reqwest::Url::parse("https://elsewhere.test/").expect("a valid URL"),
+        );
+
+        let html = "<html><body><div id='out'></div>
+            <script>
+                var out = document.getElementById('out');
+                document.addEventListener('DOMContentLoaded', function () {
+                    out.setAttribute('data-dcl-fired', 'yes');
+                    out.setAttribute('data-dcl-cookie', document.cookie);
+                    try {
+                        var dclXhr = new XMLHttpRequest();
+                        dclXhr.open('GET', 'api/dcl');
+                        dclXhr.send();
+                    } catch (e) {
+                        out.setAttribute('data-dcl-xhr-blocked', 'yes');
+                    }
+                });
+                window.addEventListener('load', function () {
+                    out.setAttribute('data-load-fired', 'yes');
+                    out.setAttribute('data-load-cookie', document.cookie);
+                    try {
+                        var loadXhr = new XMLHttpRequest();
+                        loadXhr.open('GET', 'api/load');
+                        loadXhr.send();
+                    } catch (e) {
+                        out.setAttribute('data-load-xhr-blocked', 'yes');
+                    }
+                });
+            </script>
+            </body></html>";
+
+        let page = Page::new_with_csp(html, "", new_url, 800.0, 600.0, &csp);
+
+        // Both page-ready events fired.
+        assert_eq!(
+            attribute(&page, "data-dcl-fired"),
+            Some("yes".to_string())
+        );
+        assert_eq!(attribute(&page, "data-load-fired"), Some("yes".to_string()));
+
+        // Each handler's cookie read saw the new document's jar scope only:
+        // under an empty document URL it would have seen nothing at all.
+        let dcl_cookie = attribute(&page, "data-dcl-cookie").unwrap_or_default();
+        assert!(
+            dcl_cookie.contains("load_seen=yes"),
+            "the DOMContentLoaded handler must see its own document's cookies, got: {dcl_cookie:?}"
+        );
+        assert!(
+            !dcl_cookie.contains("elsewhere_seen"),
+            "the DOMContentLoaded handler must not see another origin's cookies, got: {dcl_cookie:?}"
+        );
+        let load_cookie = attribute(&page, "data-load-cookie").unwrap_or_default();
+        assert!(
+            load_cookie.contains("load_seen=yes"),
+            "the load handler must see its own document's cookies, got: {load_cookie:?}"
+        );
+        assert!(
+            !load_cookie.contains("elsewhere_seen"),
+            "the load handler must not see another origin's cookies, got: {load_cookie:?}"
+        );
+
+        // The same-origin XHRs both handlers sent resolved against the new
+        // document's URL — not the empty one — and neither was blocked.
+        assert_eq!(attribute(&page, "data-dcl-xhr-blocked"), None);
+        assert_eq!(attribute(&page, "data-load-xhr-blocked"), None);
+        let pending = take_pending();
+        assert_eq!(pending.len(), 2);
+        assert!(
+            pending
+                .iter()
+                .all(|request| request.page_url == new_url),
+            "both handlers' requests must carry the new document's URL, got: {:?}",
+            pending.iter().map(|r| &r.page_url).collect::<Vec<_>>()
+        );
+        let urls: Vec<&str> = pending.iter().map(|r| r.url.as_str()).collect();
+        assert!(urls.contains(&"https://loadhandler.test/api/dcl"));
+        assert!(urls.contains(&"https://loadhandler.test/api/load"));
     }
 
     #[test]
