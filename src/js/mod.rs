@@ -1,6 +1,7 @@
 pub mod canvas;
 pub mod dom;
 pub mod dragdrop;
+pub mod fetch;
 pub mod navigator;
 pub mod storage;
 pub mod timers;
@@ -44,6 +45,9 @@ pub fn init_js_engine_with_arena(arena: dom::SharedArena) -> Context {
     }
     if let Err(e) = xhr::install(&mut context) {
         error!("Failed to install XMLHttpRequest bindings: {}", e);
+    }
+    if let Err(e) = fetch::install(&mut context) {
+        error!("Failed to install fetch bindings: {}", e);
     }
     info!("Initialized Boa JavaScript engine with DOM arena.");
     context

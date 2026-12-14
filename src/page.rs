@@ -726,6 +726,13 @@ impl Page {
         self.recompute_with_hover(&[]);
     }
 
+    /// Hand one fetch() answer to the promise that is waiting for it.
+    pub fn deliver_fetch_result(&mut self, result: &crate::js::fetch::FetchResult) {
+        self.make_active();
+        crate::js::fetch::deliver(&mut self.js_context, result);
+        self.recompute_with_hover(&[]);
+    }
+
     /// Run one due timer callback.
     pub fn deliver_timer_callback(&mut self, event: &crate::js::timers::TimerEvent) {
         self.make_active();
@@ -766,6 +773,8 @@ impl Page {
         crate::js::xhr::set_page_url(&self.page_url);
         // XHR scope checks need the document's policy, not just its URL.
         crate::js::xhr::set_page_csp(Some(&self.csp));
+        crate::js::fetch::set_page_url(&self.page_url);
+        crate::js::fetch::set_page_csp(Some(&self.csp));
         crate::js::dom::set_page_url(&self.page_url);
     }
 
