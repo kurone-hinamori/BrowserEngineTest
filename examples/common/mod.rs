@@ -101,8 +101,10 @@ async fn load_url(url: &str, width: f32, height: f32) -> Page {
     let css = aruto::network::merge_style_sources(&sources);
     eprintln!("{} sheets, {} bytes of CSS", sources.len(), css.len());
 
-    let mut page = Page::new_with_csp(&fetched.content, &css, width, height, &csp);
-    page.page_url = final_url;
+    // The document's URL goes into the constructor, not onto the page
+    // afterwards: construction fires `DOMContentLoaded` and `load`, and the
+    // handlers must see this document's URL and policy while they run.
+    let mut page = Page::new_with_csp(&fetched.content, &css, &final_url, width, height, &csp);
     if !sources.is_empty() {
         page.set_style_sources(sources);
     }
@@ -114,13 +116,17 @@ fn load_fixture(dir: &str, width: f32, height: f32) -> Page {
         .unwrap_or_else(|e| panic!("reading {dir}/wiki.html: {e}"));
     let css = std::fs::read_to_string(format!("{dir}/wiki.css"))
         .unwrap_or_else(|e| panic!("reading {dir}/wiki.css: {e}"));
-    let mut page = Page::new(&html, &css, width, height);
     // The app knows where the page came from, and a protocol-relative URL like
-    // `//upload.wikimedia.org/...` cannot be resolved without it.
-    page.page_url =
-        "https://ja.wikipedia.org/wiki/%E3%83%A1%E3%82%A4%E3%83%B3%E3%83%9A%E3%83%BC%E3%82%B8"
-            .into();
-    page
+    // `//upload.wikimedia.org/...` cannot be resolved without it — so the URL
+    // goes into the constructor, where the load events can see it too.
+    Page::new_with_csp(
+        &html,
+        &css,
+        "https://ja.wikipedia.org/wiki/%E3%83%A1%E3%82%A4%E3%83%B3%E3%83%9A%E3%83%BC%E3%82%B8",
+        width,
+        height,
+        &aruto::network::security::Csp::default(),
+    )
 }
 
 /// How a box is named in a dump: `tag#id.class`, or `-` for one with no

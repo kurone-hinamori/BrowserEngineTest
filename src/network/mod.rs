@@ -623,7 +623,7 @@ fn browser_default_headers() -> reqwest::header::HeaderMap {
 }
 
 /// How many redirects to follow before giving up.
-const MAX_REDIRECTS: usize = 10;
+pub const MAX_REDIRECTS: usize = 10;
 
 /// The cookie jar shared by every request.
 ///
@@ -691,7 +691,7 @@ static INSECURE_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
 
 /// The client to send this request with: the verifying one, unless the user has
 /// explicitly accepted this host's certificate.
-fn client_for(url: &str) -> &'static reqwest::Client {
+pub fn client_for(url: &str) -> &'static reqwest::Client {
     match security::host_of(url) {
         Some(host) if security::has_cert_exception(&host) => {
             log::warn!("{host}: proceeding with an unverified certificate at the user's request");
@@ -701,12 +701,102 @@ fn client_for(url: &str) -> &'static reqwest::Client {
     }
 }
 
+/// The anonymous client [`fetch_cors`] uses: the same user agent and default
+/// headers as [`HTTP_CLIENT`], but **no cookie jar**.
+///
+/// This is what makes the anonymous CORS gate sound. A browser's CORS-mode
+/// subresource fetch (a web font, say) carries no credentials across the
+/// origin line, so the server's `*` answer is enough — but only because no
+/// cookie goes out either. Sending the shared jar's cookies on such a request
+/// would turn the anonymous gate into a hole: a `*` share would licence
+/// reading a response to a request the server never agreed to authenticate.
+/// The jar's own `Set-Cookie` answers are not stored either, for the same
+/// reason: an anonymous fetch is not part of the browsing session.
+static ANON_HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .default_headers(browser_default_headers())
+        .redirect(reqwest::redirect::Policy::limited(MAX_REDIRECTS))
+        .build()
+        .expect("Failed to build the anonymous HTTP client")
+});
+
+/// [`ANON_HTTP_CLIENT`], for hosts the user has granted a certificate
+/// exception to — same certificate choice as [`client_for`], same jar-less
+/// rule.
+static ANON_INSECURE_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .default_headers(browser_default_headers())
+        .redirect(reqwest::redirect::Policy::limited(MAX_REDIRECTS))
+        .danger_accept_invalid_certs(true)
+        .build()
+        .expect("Failed to build the certificate-exception anonymous HTTP client")
+});
+
+/// The anonymous client for this URL: the verifying-or-exception choice
+/// [`client_for`] makes, without the cookie jar. See [`ANON_HTTP_CLIENT`].
+pub fn anon_client_for(url: &str) -> &'static reqwest::Client {
+    match security::host_of(url) {
+        Some(host) if security::has_cert_exception(&host) => {
+            log::warn!("{host}: proceeding with an unverified certificate at the user's request");
+            &ANON_INSECURE_CLIENT
+        }
+        _ => &ANON_HTTP_CLIENT,
+    }
+}
+
+/// The client XMLHttpRequest uses: same session as [`HTTP_CLIENT`] — same
+/// cookies, same default headers, same user agent — but it does not follow
+/// redirects on its own.
+///
+/// XHR has to apply its scope checks (CSP `connect-src`, mixed content) to
+/// every redirect hop, including the 3xx's own `Location`, which a client
+/// that follows redirects internally does not allow. The 3xx comes back
+/// instead, and [`crate::js::xhr`] walks the hops itself.
+static XHR_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .default_headers(browser_default_headers())
+        .cookie_provider(COOKIE_JAR.clone())
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("Failed to build the XMLHttpRequest HTTP client")
+});
+
+/// [`XHR_CLIENT`], for hosts the user has granted a certificate exception to.
+static XHR_INSECURE_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .default_headers(browser_default_headers())
+        .cookie_provider(COOKIE_JAR.clone())
+        .redirect(reqwest::redirect::Policy::none())
+        .danger_accept_invalid_certs(true)
+        .build()
+        .expect("Failed to build the certificate-exception XMLHttpRequest client")
+});
+
+/// The XMLHttpRequest client for this URL: the same choice [`client_for`]
+/// makes between the verifying one and the certificate-exception one.
+pub fn xhr_client_for(url: &str) -> &'static reqwest::Client {
+    match security::host_of(url) {
+        Some(host) if security::has_cert_exception(&host) => &XHR_INSECURE_CLIENT,
+        _ => &XHR_CLIENT,
+    }
+}
+
 /// Fetch a subresource that the CORS rules apply to, such as a web font.
 ///
 /// Sends the document's `Origin` and refuses a cross-origin response the server
 /// did not agree to share. A font is the case that matters here: browsers fetch
 /// them in CORS mode precisely so a site cannot quietly read a font file it was
-/// not given permission to.
+/// not given permission to. The gate is the anonymous one
+/// ([`security::cors_allows_anonymous`]): a browser's CORS-mode font fetch
+/// carries no credentials across the origin line, so a `*` answer is as good
+/// as an exact one. To match, the request goes through the jar-less
+/// [`anon_client_for`] — the gate is only sound while nothing is sent with it.
+/// A credentialed request — an XHR, say — must be named exactly; see
+/// [`security::cors_allows`].
 pub async fn fetch_cors(
     url: &str,
     document_url: &str,
@@ -716,7 +806,7 @@ pub async fn fetch_cors(
         return fetch_image(url).await;
     }
 
-    let mut request = client_for(url).get(url).timeout(timeout);
+    let mut request = anon_client_for(url).get(url).timeout(timeout);
     if let Some(origin) = security::Origin::parse(document_url) {
         request = request.header(reqwest::header::ORIGIN, origin.serialize());
     }
@@ -729,7 +819,7 @@ pub async fn fetch_cors(
         .map(|v| v.to_string());
     let final_url = response.url().to_string();
 
-    if !security::cors_allows(document_url, &final_url, allow_origin.as_deref()) {
+    if !security::cors_allows_anonymous(document_url, &final_url, allow_origin.as_deref()) {
         return Err(NetworkError::Blocked(format!(
             "{final_url} was refused by CORS (Access-Control-Allow-Origin: {})",
             allow_origin.as_deref().unwrap_or("absent")
@@ -1524,6 +1614,83 @@ mod tests {
 
         // And the client is genuinely one instance, not rebuilt per call.
         assert!(std::ptr::eq(http_client(), http_client()));
+    }
+
+    /// The anonymous CORS gate (`*` accepted) is only sound while the request
+    /// carries no credentials, so [`fetch_cors`] goes through the jar-less
+    /// [`anon_client_for`]: a cookie the jar holds for the target origin must
+    /// never appear on the wire, and a `Set-Cookie` in the answer must not
+    /// reach the jar either.
+    #[tokio::test]
+    async fn the_anonymous_fetch_sends_no_cookies_and_accepts_a_wildcard() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind a local port");
+        let addr = listener.local_addr().expect("local address");
+        let url = format!("http://{addr}/font.woff2");
+
+        // A cookie the shared jar holds for this origin: the shared client
+        // would send it, the anonymous one must not.
+        let jar = cookie_jar();
+        jar.add_cookie_str(
+            "anonprobe=yes; Path=/",
+            &format!("http://{addr}/").parse().expect("a valid URL"),
+        );
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                let n = socket.read(&mut chunk).await.expect("read");
+                if n == 0 {
+                    break;
+                }
+                request.extend_from_slice(&chunk[..n]);
+                if request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let request = String::from_utf8_lossy(&request).into_owned();
+            let body = b"fontbytes";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\n\
+                 access-control-allow-origin: *\r\n\
+                 set-cookie: anonstored=1; Path=/\r\n\
+                 content-length: {}\r\n\
+                 connection: close\r\n\r\n",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.expect("write");
+            socket.write_all(body).await.expect("write body");
+            socket.flush().await.expect("flush");
+            request
+        });
+
+        // A document from elsewhere, so the answer `*` is what lets the fetch
+        // through at all: the anonymous gate is genuinely exercised
+        // cross-origin, not passed by same-origin.
+        let bytes = fetch_cors(&url, "http://elsewhere.test/", std::time::Duration::from_secs(10))
+            .await
+            .expect("a `*` answer must let an anonymous fetch through");
+        assert_eq!(bytes, b"fontbytes");
+
+        let request = server.await.expect("server task");
+        assert!(
+            !request
+                .lines()
+                .any(|line| line.to_ascii_lowercase().starts_with("cookie:")),
+            "the anonymous fetch must carry no cookie, got:\n{request}"
+        );
+
+        // The answer's Set-Cookie must not land in the jar either: an
+        // anonymous fetch is not part of the browsing session.
+        assert!(
+            !cookies_for(jar, &format!("http://{addr}/")).contains("anonstored"),
+            "an anonymous fetch must not store a Set-Cookie"
+        );
     }
 
     #[test]

@@ -3,7 +3,9 @@ pub mod dom;
 pub mod dragdrop;
 pub mod navigator;
 pub mod storage;
+pub mod timers;
 pub mod websocket;
+pub mod xhr;
 
 use boa_engine::{Context, Source};
 use log::{error, info};
@@ -36,6 +38,12 @@ pub fn init_js_engine_with_arena(arena: dom::SharedArena) -> Context {
     }
     if let Err(e) = websocket::install(&mut context) {
         error!("Failed to install WebSocket bindings: {}", e);
+    }
+    if let Err(e) = timers::install(&mut context) {
+        error!("Failed to install timer bindings: {}", e);
+    }
+    if let Err(e) = xhr::install(&mut context) {
+        error!("Failed to install XMLHttpRequest bindings: {}", e);
     }
     info!("Initialized Boa JavaScript engine with DOM arena.");
     context

@@ -298,6 +298,11 @@ pub struct ArutoApp {
     drag: crate::browser::dragdrop::DragState,
     /// The WebSocket connections the active page has open.
     sockets: crate::network::websocket::SocketManager,
+    /// The channel XMLHttpRequest answers travel back on, from the runtime to
+    /// the frame clock. Made with the first request; the sender is cloned into
+    /// each request task, the receiver is drained every frame.
+    xhr_tx: Option<std::sync::mpsc::Sender<crate::js::xhr::XhrResult>>,
+    xhr_rx: Option<std::sync::mpsc::Receiver<crate::js::xhr::XhrResult>>,
     /// Files the window manager has handed us, waiting to be delivered to the
     /// page as one drop rather than one per file.
     pending_file_drops: Vec<std::path::PathBuf>,
@@ -602,6 +607,8 @@ impl ArutoApp {
             toasts: crate::browser::notifications::ToastStack::default(),
             drag: crate::browser::dragdrop::DragState::default(),
             sockets: crate::network::websocket::SocketManager::new(),
+            xhr_tx: None,
+            xhr_rx: None,
             pending_file_drops: Vec::new(),
             bookmark_pane_open: true,
             collapsed_bookmark_folders: std::collections::HashSet::new(),
@@ -1862,6 +1869,16 @@ impl ArutoApp {
         // being replaced, and does not carry over to the new one.
         self.focused_page_input = None;
 
+        // The outgoing page owned every timer and request in flight. Reset
+        // before the new document is built: its inline scripts run inside
+        // `Page::new`, and nothing the old page scheduled may reach them.
+        // The document URL goes too, so nothing the new document's scripts
+        // read is scoped to the outgoing one.
+        crate::js::timers::reset();
+        crate::js::xhr::reset();
+        crate::js::websocket::reset();
+        crate::js::dom::set_page_url("");
+
         let mut new_page = crate::page::Page::new(html_source, css_source, w, h);
         let zoom = self.active_zoom();
         if (zoom - 1.0).abs() > 0.001 {
@@ -2347,7 +2364,19 @@ impl ArutoApp {
                 if width < 1.0 || height < 1.0 {
                     continue;
                 }
-                let Some(mut framed) = Self::load_framed_document(&url, width, height).await else {
+                // The frame is built under its own generation of timers and
+                // requests: whatever its inline scripts schedule or send
+                // belongs to the frame's document, and the parent's frame
+                // loop drops them on delivery instead of running them as if
+                // the parent had asked. The parent's own generation goes back
+                // in place afterwards, so its pending timers survive the
+                // frame's construction.
+                let timers_generation = crate::js::timers::advance_generation();
+                let requests_generation = crate::js::xhr::advance_generation();
+                let built = Self::load_framed_document(&url, width, height).await;
+                crate::js::timers::set_generation(timers_generation);
+                crate::js::xhr::set_generation(requests_generation);
+                let Some(mut framed) = built else {
                     continue;
                 };
                 Self::load_frames(&mut framed, csp, depth + 1).await;
@@ -2384,8 +2413,20 @@ impl ArutoApp {
             .await
             .unwrap_or_else(|_| crate::network::extract_css(&html));
 
-        let mut framed = crate::page::Page::new_with_csp(&html, &css, width, height, &csp);
-        framed.page_url = final_url;
+        // Stamp the frame's URL and policy before it is built, as the top-level
+        // load does before building the page: inline scripts run inside
+        // `Page::new_with_csp` below, and a request or cookie read they make
+        // must be scoped to the frame — not the parent document that is
+        // building it. The same URL goes into the page object itself, so the
+        // `load` and `DOMContentLoaded` handlers fired at the end of
+        // construction run under the frame's URL too.
+        crate::js::xhr::set_page_url(&final_url);
+        crate::js::xhr::set_page_csp(Some(&csp));
+        crate::js::websocket::set_page_url(&final_url);
+        crate::js::dom::set_page_url(&final_url);
+
+        let mut framed =
+            crate::page::Page::new_with_csp(&html, &css, &final_url, width, height, &csp);
 
         let requests =
             framed.pending_image_requests(crate::layout::Rect::new(0.0, 0.0, width, height));
@@ -2662,10 +2703,33 @@ impl ArutoApp {
         // hold that id on the new page.
         self.focused_page_input = None;
 
-        let mut new_page = crate::page::Page::new_with_csp(html_source, css_source, w, h, csp);
-        if let Some(url) = &base_url {
-            new_page.page_url = url.to_string();
-        }
+        // The outgoing page owned every timer and request in flight. Reset
+        // here, before the new document is built: inline scripts run inside
+        // `Page::new_with_csp` below, and a callback or answer the old page
+        // scheduled must not be delivered to the new one. (It used to be reset
+        // in `close_page_sockets`, which runs only after this — too late: the
+        // new page's scripts had already run against the old page's state.)
+        // The outgoing document's URL and policy are cleared with it.
+        crate::js::timers::reset();
+        crate::js::xhr::reset();
+        crate::js::websocket::reset();
+        crate::js::dom::set_page_url("");
+
+        // Stamp the incoming document's URL and policy before it is built:
+        // inline scripts run inside `Page::new_with_csp` below, and a request
+        // or cookie read they make must be scoped to this document — not the
+        // outgoing one, whose values the reset above just cleared. The same
+        // URL goes into the page object itself, so the `load` and
+        // `DOMContentLoaded` handlers fired at the end of construction run
+        // under the new document's URL too.
+        let incoming_url = base_url.unwrap_or("");
+        crate::js::xhr::set_page_url(incoming_url);
+        crate::js::xhr::set_page_csp(Some(csp));
+        crate::js::websocket::set_page_url(incoming_url);
+        crate::js::dom::set_page_url(incoming_url);
+
+        let mut new_page =
+            crate::page::Page::new_with_csp(html_source, css_source, incoming_url, w, h, csp);
         // After the URL, because a sheet is matched to its `<link>` by href and
         // a relative one cannot be resolved without knowing where we are.
         if !style_sources.is_empty() {
@@ -3396,6 +3460,14 @@ impl ArutoApp {
 
     /// Creates a new blank tab, activates it, and focuses the address bar.
     pub fn create_new_tab(&mut self) -> crate::browser::tab::TabId {
+        // The current page is being left for a blank one: its timers and
+        // requests belong to the document that scheduled them, not to
+        // whatever shows next. The document URL and policy go with it, so a
+        // blank page's scripts inherit nothing from the page being left.
+        crate::js::timers::reset();
+        crate::js::xhr::reset();
+        crate::js::websocket::reset();
+        crate::js::dom::set_page_url("");
         let id = self.tab_manager.create_tab();
         self.tab_manager.activate_tab(id);
         self.address_input.clear();
@@ -3410,7 +3482,18 @@ impl ArutoApp {
     /// Closes a specified tab and updates active tab state.
     pub fn close_tab(&mut self, tab_id: crate::browser::tab::TabId) {
         self.group_manager.remove_tab_from_any_group(tab_id);
+        let was_active = self.tab_manager.active_tab_id() == Some(tab_id);
         self.tab_manager.close_tab(tab_id);
+        // Closing the showing tab hands the window thread to another
+        // document (its neighbour, or a fresh blank one): the closed page's
+        // timers and requests must not be delivered to it. A background tab
+        // closing changes nothing for the page on screen.
+        if was_active {
+            crate::js::timers::reset();
+            crate::js::xhr::reset();
+            crate::js::websocket::reset();
+            crate::js::dom::set_page_url("");
+        }
         if self.tab_manager.active_tab_id().is_none() {
             let new_id = self.tab_manager.create_tab();
             self.tab_manager.activate_tab(new_id);
@@ -4054,10 +4137,75 @@ impl ArutoApp {
         changed
     }
 
-    /// Drop every socket the page being left had open.
+    /// Drop everything the page being left had in flight: its sockets and
+    /// websocket state. Timers and requests are *not* reset here — they are
+    /// reset where the incoming document is built, before its inline scripts
+    /// run; by the time this runs the new page's scripts have already been
+    /// executing against whatever state was left behind.
     fn close_page_sockets(&mut self) {
         self.sockets.close_all();
         crate::js::websocket::reset();
+    }
+
+    /// Run every timer callback whose time has come, on the frame clock.
+    ///
+    /// A callback is script like any other: it runs here, never in the middle
+    /// of the script that scheduled it. One that schedules another is picked
+    /// up by the next frame, which is the same patience a browser shows.
+    fn pump_timers(&mut self) -> bool {
+        let due = crate::js::timers::take_due(std::time::Instant::now());
+        if due.is_empty() {
+            return false;
+        }
+        if let Some(page) = self.tab_manager.get_active_tab_page_mut() {
+            for event in &due {
+                page.deliver_timer_callback(event);
+            }
+        }
+        true
+    }
+
+    /// Start the XMLHttpRequests a page queued and deliver the answers that
+    /// have come back — the same frame-clock division [`Self::pump_sockets`]
+    /// makes, through the shared HTTP client on the runtime.
+    fn pump_xhrs(&mut self) -> bool {
+        let Some(runtime) = self.tokio_rt.as_ref().map(|rt| rt.handle().clone()) else {
+            return false;
+        };
+
+        let mut changed = false;
+
+        // Answers that came back while the last frame was being drawn.
+        while let Some(receiver) = self.xhr_rx.as_ref() {
+            match receiver.try_recv() {
+                Ok(result) => {
+                    if let Some(page) = self.tab_manager.get_active_tab_page_mut() {
+                        page.deliver_xhr_result(&result);
+                    }
+                    changed = true;
+                }
+                Err(_) => break,
+            }
+        }
+
+        let pending = crate::js::xhr::take_pending();
+        if !pending.is_empty() {
+            if self.xhr_tx.is_none() {
+                let (tx, rx) = std::sync::mpsc::channel();
+                self.xhr_tx = Some(tx);
+                self.xhr_rx = Some(rx);
+            }
+            let tx = self
+                .xhr_tx
+                .clone()
+                .expect("the channel was just made or already held");
+            for wanted in pending {
+                log::info!("XMLHttpRequest {} {}", wanted.method, wanted.url);
+                runtime.spawn(crate::js::xhr::perform(wanted, tx.clone()));
+            }
+            changed = true;
+        }
+        changed
     }
 
     /// The layout-space point a window position falls on in the page.
@@ -4777,6 +4925,17 @@ impl ApplicationHandler for ArutoApp {
                                     self.reload_active_tab();
                                 }
                                 HitTestResult::TabButton(tab_id) => {
+                                    // Switching to another tab hands the window
+                                    // thread to that tab's document: the current
+                                    // page's timers and requests belong to it,
+                                    // not to the page shown next. Clicking the
+                                    // tab already showing changes no document.
+                                    if self.tab_manager.active_tab_id() != Some(tab_id) {
+                                        crate::js::timers::reset();
+                                        crate::js::xhr::reset();
+                                        crate::js::websocket::reset();
+                                        crate::js::dom::set_page_url("");
+                                    }
                                     self.tab_manager.activate_tab(tab_id);
                                     if let Some(tab) = self.tab_manager.active_tab() {
                                         self.address_input = tab.url.clone();
@@ -5359,6 +5518,14 @@ impl ApplicationHandler for ArutoApp {
                     self.recompose();
                 }
 
+                if self.pump_timers() {
+                    self.recompose();
+                }
+
+                if self.pump_xhrs() {
+                    self.recompose();
+                }
+
                 if let Some(ref mut renderer) = self.renderer
                     && let Err(e) = renderer.render()
                 {
@@ -5418,6 +5585,15 @@ impl ApplicationHandler for ArutoApp {
                                     let idx =
                                         tabs.iter().position(|&id| id == current).unwrap_or(0);
                                     let next_idx = (idx + 1) % tabs.len();
+                                    // Same as clicking a tab: the document on
+                                    // screen changes, so the current page's
+                                    // timers and requests go with it.
+                                    if tabs[next_idx] != current {
+                                        crate::js::timers::reset();
+                                        crate::js::xhr::reset();
+                                        crate::js::websocket::reset();
+                                        crate::js::dom::set_page_url("");
+                                    }
                                     self.tab_manager.activate_tab(tabs[next_idx]);
                                     if let Some(tab) = self.tab_manager.active_tab() {
                                         self.address_input = tab.url.clone();

@@ -208,6 +208,7 @@ mod tests {
         let page = Page::new_with_storage(
             "<html><body></body></html>",
             "",
+            "",
             800.0,
             600.0,
             &crate::network::security::Csp::default(),
