@@ -739,30 +739,25 @@ where
             }
         }
 
-        let mut all_applied = Vec::new();
-
         // Pass 1: Normal declarations (ascending specificity — higher wins by overwriting)
         normal_decls.sort_by(|a, b| a.1.cmp(&b.1));
-        for (decl, _) in normal_decls {
-            computed = computed.from_declaration_with_ctx(decl, length_ctx);
-            all_applied.push((*decl).clone());
-        }
 
         // Pass 2: !important declarations (override normal, ascending specificity)
         important_decls.sort_by(|a, b| a.1.cmp(&b.1));
-        for (decl, _) in important_decls {
-            computed = computed.from_declaration_with_ctx(decl, length_ctx);
-            all_applied.push((*decl).clone());
-        }
 
         // Pass 3: Inline `style` attribute — highest specificity per CSS spec.
+        let mut all_applied: Vec<Declaration> =
+            normal_decls.iter().map(|(decl, _)| (*decl).clone()).collect();
+        all_applied.extend(important_decls.iter().map(|(decl, _)| (*decl).clone()));
         if let Some(style_attr) = node.get_attr("style") {
-            let inline_decls = parse_declarations(style_attr);
-            for decl in &inline_decls {
-                computed = computed.from_declaration_with_ctx(decl, length_ctx);
-                all_applied.push(decl.clone());
-            }
+            all_applied.extend(parse_declarations(style_attr));
         }
+
+        // The order above decides which declaration wins each property. The
+        // application itself goes custom properties first, so `var()`
+        // references resolve against the element's complete set regardless of
+        // where its own `--*` declarations sit in the cascade.
+        computed = apply_decls_with_vars(computed, all_applied.iter(), length_ctx);
 
         computed.blockify_if_out_of_flow();
         applied_decls_per_element.insert(node_id, all_applied);
@@ -796,9 +791,10 @@ where
 
                 // Re-evaluate applied declarations with inherited CSS custom properties
                 if let Some(decls) = applied_decls_per_element.get(&node_id) {
-                    for decl in decls {
-                        inherited = inherited.from_declaration_with_ctx(decl, length_ctx);
-                    }
+                    // Same computed-value-time ordering as Phase 1: custom
+                    // properties first, then everything else resolving `var()`
+                    // against the inherited-plus-own set.
+                    inherited = apply_decls_with_vars(inherited, decls.iter(), length_ctx);
                 }
 
                 // This pass rebuilds from a fresh base, so anything Phase 1
@@ -862,9 +858,13 @@ where
                 inherit_properties(&origin, initial_values(zoom), length_ctx.font_size);
             // A generated box is inline unless the page says otherwise.
             computed.display = DisplayType::Inline;
-            for (decl, _) in matched {
-                computed = computed.from_declaration_with_ctx(decl, length_ctx);
-            }
+            // Custom properties first, then the rest — the same
+            // computed-value-time ordering as the element cascade.
+            computed = apply_decls_with_vars(
+                computed,
+                matched.iter().map(|(decl, _)| *decl),
+                length_ctx,
+            );
 
             if computed.content.generates_box() {
                 result.insert(pseudo_style_key(node_id, kind), computed);
@@ -873,6 +873,39 @@ where
     }
 
     result
+}
+
+/// Apply declarations to a set of computed values, in cascade order, with
+/// `var()` substitution happening at computed-value time.
+///
+/// Custom properties are applied first — they store their value raw, so a
+/// later declaration of the same name wins — and then every other declaration
+/// resolves its `var()` references against that complete set. This is what
+/// makes `div { color: var(--c); --c: red; }` paint red: the cascade order
+/// still decides which declaration wins each property, but a `var()` sees the
+/// element's final custom properties no matter where the element's own `--*`
+/// declarations sit relative to the use.
+fn apply_decls_with_vars<'a>(
+    mut computed: ComputedValues,
+    decls: impl IntoIterator<Item = &'a Declaration>,
+    length_ctx: LengthContext,
+) -> ComputedValues {
+    let mut custom = Vec::new();
+    let mut regular = Vec::new();
+    for decl in decls {
+        if decl.property.starts_with("--") {
+            custom.push(decl);
+        } else {
+            regular.push(decl);
+        }
+    }
+    for decl in custom {
+        computed = computed.from_declaration_with_ctx(decl, length_ctx);
+    }
+    for decl in regular {
+        computed = computed.from_declaration_with_ctx(decl, length_ctx);
+    }
+    computed
 }
 
 /// Everything about the shape of the document that the selectors ask about.
@@ -7707,6 +7740,102 @@ mod tests {
         let child_styles = styles.get(&child_id).expect("child styles");
         assert_eq!(child_styles.background_color, Some([255, 128, 0, 255]));
         assert_eq!(child_styles.color, Some([255, 128, 0, 255]));
+    }
+
+    #[test]
+    fn test_css_variable_declared_after_use_in_same_rule() {
+        // A `var()` must resolve against the element's complete set of custom
+        // properties, so a `--*` declared after the use still applies.
+        let html = r#"<html><body><div id="d">x</div></body></html>"#;
+        let css = r#"div { color: var(--c); --c: #ff0000; }"#;
+        let arena = crate::html::parse_html(html);
+        let stylesheet = parser::parse_stylesheet(css);
+        let styles = compute_styles_for_tree(&arena, &stylesheet, (1024.0, 768.0));
+
+        let nodes = arena.nodes.borrow();
+        let id = nodes
+            .iter()
+            .position(|n| n.is_element() && n.get_attr("id") == Some("d"))
+            .unwrap() as u32;
+        let s = styles.get(&id).expect("div styles");
+        assert_eq!(s.color, Some([255, 0, 0, 255]));
+    }
+
+    #[test]
+    fn test_css_variable_across_specificity() {
+        // The custom property may come from a lower-specificity rule than the
+        // `var()` use; computed-value-time substitution still finds it.
+        let html = r#"<html><body><div id="x">y</div></body></html>"#;
+        let css = r#"div { color: var(--c); } #x { --c: #ff0000; }"#;
+        let arena = crate::html::parse_html(html);
+        let stylesheet = parser::parse_stylesheet(css);
+        let styles = compute_styles_for_tree(&arena, &stylesheet, (1024.0, 768.0));
+
+        let nodes = arena.nodes.borrow();
+        let id = nodes
+            .iter()
+            .position(|n| n.is_element() && n.get_attr("id") == Some("x"))
+            .unwrap() as u32;
+        let s = styles.get(&id).expect("div styles");
+        assert_eq!(s.color, Some([255, 0, 0, 255]));
+    }
+
+    #[test]
+    fn test_css_declaration_order_winner_preserved() {
+        // Reordering for var() substitution must not change which declaration
+        // wins a property: the later `color` still overrides the earlier one.
+        let html = r#"<html><body><div id="d">x</div></body></html>"#;
+        let css = r#"div { color: var(--c); --c: #ff0000; color: rgb(0, 0, 255); }"#;
+        let arena = crate::html::parse_html(html);
+        let stylesheet = parser::parse_stylesheet(css);
+        let styles = compute_styles_for_tree(&arena, &stylesheet, (1024.0, 768.0));
+
+        let nodes = arena.nodes.borrow();
+        let id = nodes
+            .iter()
+            .position(|n| n.is_element() && n.get_attr("id") == Some("d"))
+            .unwrap() as u32;
+        let s = styles.get(&id).expect("div styles");
+        assert_eq!(s.color, Some([0, 0, 255, 255]));
+    }
+
+    #[test]
+    fn test_css_important_custom_property_wins_regardless_of_order() {
+        // An !important `--*` beats a normal one wherever it sits in the rule.
+        let html = r#"<html><body><div id="d">x</div></body></html>"#;
+        let css = r#"div { --c: #0000ff; --c: #ff0000 !important; color: var(--c); }"#;
+        let arena = crate::html::parse_html(html);
+        let stylesheet = parser::parse_stylesheet(css);
+        let styles = compute_styles_for_tree(&arena, &stylesheet, (1024.0, 768.0));
+
+        let nodes = arena.nodes.borrow();
+        let id = nodes
+            .iter()
+            .position(|n| n.is_element() && n.get_attr("id") == Some("d"))
+            .unwrap() as u32;
+        let s = styles.get(&id).expect("div styles");
+        assert_eq!(s.color, Some([255, 0, 0, 255]));
+    }
+
+    #[test]
+    fn test_css_pseudo_element_var_resolution() {
+        // The generated `::before` box also resolves var() against its own
+        // complete custom-property set, whatever the declaration order.
+        let html = r#"<html><body><div id="d">x</div></body></html>"#;
+        let css = r#"div::before { content: "x"; color: var(--c); --c: #ff0000; }"#;
+        let arena = crate::html::parse_html(html);
+        let stylesheet = parser::parse_stylesheet(css);
+        let styles = compute_styles_for_tree(&arena, &stylesheet, (1024.0, 768.0));
+
+        let nodes = arena.nodes.borrow();
+        let id = nodes
+            .iter()
+            .position(|n| n.is_element() && n.get_attr("id") == Some("d"))
+            .unwrap() as u32;
+        let pseudo = styles
+            .get(&pseudo_style_key(id, PseudoKind::Before))
+            .expect("pseudo styles");
+        assert_eq!(pseudo.color, Some([255, 0, 0, 255]));
     }
 
     #[test]
