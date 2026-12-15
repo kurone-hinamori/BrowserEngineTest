@@ -7,13 +7,14 @@
 //! answer comes back on the frame clock, resolving or rejecting the
 //! promise then — never in the middle of a script that is already running.
 //!
-//! The request goes through [`crate::network::xhr_client_for`], so it
-//! carries the browser's standard headers and shares the process-wide
-//! cookie jar. Redirects are walked one hop at a time here rather than by
-//! the HTTP client, so that every hop passes the same scope checks the
-//! document's own request did. Nothing here is a way around a site: the
-//! URL scoping rules are the same ones the rest of the network layer
-//! applies.
+//! The request goes through the client its `credentials` mode asks for:
+//! [`crate::network::xhr_client_for`] — the browser's standard headers and
+//! the process-wide cookie jar — or the jar-less
+//! [`crate::network::anon_client_for`] for `omit`. Redirects are walked
+//! one hop at a time here rather than by the HTTP client, so that every hop
+//! passes the same scope checks the document's own request did. Nothing
+//! here is a way around a site: the URL scoping rules are the same ones the
+//! rest of the network layer applies.
 
 use std::cell::RefCell;
 use std::time::Duration;
@@ -27,6 +28,7 @@ use boa_engine::{
 
 use crate::network::security::{
     Csp, ResourceKind, SubresourceDecision, check_subresource, cors_allows,
+    cors_allows_anonymous, same_origin,
 };
 use crate::network::MAX_REDIRECTS;
 
@@ -35,6 +37,34 @@ use crate::network::MAX_REDIRECTS;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
 
 pub type FetchId = u32;
+
+/// The `credentials` init value: whether the request carries the cookie
+/// jar, and whether an answer that changes the jar is saved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Credentials {
+    /// No cookies go out with the request, and none of an answer's come
+    /// back into the jar.
+    Omit,
+    /// The jar goes with same-origin requests only (the default).
+    #[default]
+    SameOrigin,
+    /// The jar goes with every request, cross-origin answers included.
+    Include,
+}
+
+/// The `mode` init value: how an answer's readability is gated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FetchMode {
+    /// Only a same-origin answer comes back readable.
+    SameOrigin,
+    /// The CORS gate decides, as it does for XHR (the default).
+    #[default]
+    Cors,
+    /// The share check is skipped: the request goes out whatever the
+    /// answer's origin says. A browser would make such an answer opaque;
+    /// this engine resolves with the answer as it came.
+    NoCors,
+}
 
 /// One fetch a page has asked for, waiting for the window thread.
 #[derive(Debug, Clone)]
@@ -56,6 +86,11 @@ pub struct PendingFetch {
     pub url: String,
     pub headers: Vec<(String, String)>,
     pub body: Option<String>,
+    /// Whether the request carries the cookie jar, and an answer that
+    /// changes the jar is saved.
+    pub credentials: Credentials,
+    /// How the answer's readability is gated.
+    pub mode: FetchMode,
 }
 
 /// What came back, delivered to the page on the frame clock.
@@ -65,9 +100,10 @@ pub struct FetchResult {
     /// The generation of the document that asked for the fetch; delivery
     /// drops an answer whose generation is no longer current.
     pub generation: u64,
-    /// Whether a response arrived at all. An HTTP error status is still a
-    /// response: fetch resolves its promise with it, and only a network
-    /// failure rejects.
+    /// Whether the response's status is a success (200–299). An HTTP
+    /// error status still arrives as a response: fetch resolves its
+    /// promise with it, `ok` is false, and only a network failure
+    /// rejects.
     pub ok: bool,
     pub status: u16,
     /// The response headers, pre-joined as `Name: value\r\n` per line.
@@ -286,6 +322,8 @@ fn fetch_native(args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let mut method = String::new();
     let mut headers: Vec<(String, String)> = Vec::new();
     let mut body: Option<String> = None;
+    let mut credentials = Credentials::default();
+    let mut mode = FetchMode::default();
     if let Some(init) = args.get(1)
         && let Some(init) = init.as_object()
     {
@@ -303,6 +341,44 @@ fn fetch_native(args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
             && let Some(value) = value.as_string()
         {
             body = Some(value.to_std_string_escaped());
+        }
+        if let Ok(value) = init.get(js_string!("credentials"), ctx)
+            && let Some(value) = value.as_string()
+        {
+            match value.to_std_string_escaped().as_str() {
+                "omit" => credentials = Credentials::Omit,
+                "same-origin" => credentials = Credentials::SameOrigin,
+                "include" => credentials = Credentials::Include,
+                _ => {
+                    let error = JsValue::from(
+                        JsNativeError::syntax()
+                            .with_message("not a valid credentials value")
+                            .to_opaque(ctx),
+                    );
+                    let (promise, resolvers) = JsPromise::new_pending(ctx);
+                    let _ = resolvers.reject.call(&JsValue::undefined(), &[error], ctx);
+                    return Ok(JsValue::from(promise));
+                }
+            }
+        }
+        if let Ok(value) = init.get(js_string!("mode"), ctx)
+            && let Some(value) = value.as_string()
+        {
+            match value.to_std_string_escaped().as_str() {
+                "same-origin" => mode = FetchMode::SameOrigin,
+                "cors" => mode = FetchMode::Cors,
+                "no-cors" => mode = FetchMode::NoCors,
+                _ => {
+                    let error = JsValue::from(
+                        JsNativeError::syntax()
+                            .with_message("not a valid mode value")
+                            .to_opaque(ctx),
+                    );
+                    let (promise, resolvers) = JsPromise::new_pending(ctx);
+                    let _ = resolvers.reject.call(&JsValue::undefined(), &[error], ctx);
+                    return Ok(JsValue::from(promise));
+                }
+            }
         }
     }
 
@@ -350,6 +426,8 @@ fn fetch_native(args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
                     body,
                     page_url,
                     csp: PAGE_CSP.with(|page| page.borrow().clone()),
+                    credentials,
+                    mode,
                 });
             });
             // The request will fail scoping on the runtime; deliver the
@@ -374,6 +452,8 @@ fn fetch_native(args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
             body,
             page_url,
             csp: PAGE_CSP.with(|page| page.borrow().clone()),
+            credentials,
+            mode,
         });
     });
     Ok(JsValue::from(promise))
@@ -677,10 +757,14 @@ fn headers_get(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<
 /// Runs on the runtime, never on the window thread: the answer reaches the
 /// page through the channel the window thread drains on its frame clock.
 pub async fn perform(request: PendingFetch, tx: std::sync::mpsc::Sender<FetchResult>) {
+    let credentials = request.credentials;
     let result = fetch_with_scopes(request).await;
     // A response may have carried `Set-Cookie`; the jar is process-wide and
-    // persists on the same trigger as a page load.
-    crate::network::save_cookies();
+    // persists on the same trigger as a page load. `omit` asked for no part
+    // in the jar, so an answer that changed one is not saved.
+    if credentials != Credentials::Omit {
+        crate::network::save_cookies();
+    }
     let _ = tx.send(result);
 }
 
@@ -698,6 +782,8 @@ pub async fn perform(request: PendingFetch, tx: std::sync::mpsc::Sender<FetchRes
 async fn fetch_with_scopes(request: PendingFetch) -> FetchResult {
     let id = request.id;
     let generation = request.generation;
+    let credentials = request.credentials;
+    let mode = request.mode;
     let default_csp = Csp::default();
     let csp = request.csp.as_ref().unwrap_or(&default_csp);
     let method = reqwest::Method::from_bytes(request.method.as_bytes())
@@ -714,7 +800,13 @@ async fn fetch_with_scopes(request: PendingFetch) -> FetchResult {
     };
     let mut hops = 0usize;
     let response = loop {
-        let client = crate::network::xhr_client_for(&url);
+        // `omit` asks for no part in the cookie jar, so the request goes
+        // out on the jar-less client; everything else carries the jar.
+        let client = if credentials == Credentials::Omit {
+            crate::network::anon_client_for(&url)
+        } else {
+            crate::network::xhr_client_for(&url)
+        };
         let mut builder = client.request(method.clone(), &url).timeout(REQUEST_TIMEOUT);
         for (name, value) in &request.headers {
             if let (Ok(name), Ok(value)) = (
@@ -756,15 +848,31 @@ async fn fetch_with_scopes(request: PendingFetch) -> FetchResult {
     let status = response.status().as_u16();
     let headers = response.headers();
 
-    // A cross-origin answer the server did not agree to share is not
-    // readable: the promise rejects, as it would in a browser. The request
-    // carried the cookie jar, so the answer must name this origin exactly —
-    // `*` is refused, as in a browser.
+    // Whether the answer is readable, and by which rule, follows the
+    // request's `mode` and `credentials`:
+    // - `no-cors` skips the check; the request goes out whatever the
+    //   answer's origin says.
+    // - `same-origin` reads only a same-origin answer.
+    // - `cors` (the default) goes through the CORS gate. A request that
+    //   carried the cookie jar must be named exactly — `*` is refused, as
+    //   in a browser — while `omit` sent no credentials, so `*` is a
+    //   share.
     let allow_origin = headers
         .get("access-control-allow-origin")
         .and_then(|value| value.to_str().ok())
         .map(str::to_string);
-    if !cors_allows(&request.page_url, &url, allow_origin.as_deref()) {
+    let shared = match mode {
+        FetchMode::NoCors => true,
+        FetchMode::SameOrigin => same_origin(&request.page_url, &url),
+        FetchMode::Cors => {
+            if credentials == Credentials::Omit {
+                cors_allows_anonymous(&request.page_url, &url, allow_origin.as_deref())
+            } else {
+                cors_allows(&request.page_url, &url, allow_origin.as_deref())
+            }
+        }
+    };
+    if !shared {
         return network_error(
             id,
             generation,
@@ -792,7 +900,7 @@ async fn fetch_with_scopes(request: PendingFetch) -> FetchResult {
             FetchResult {
                 id,
                 generation,
-                ok: true,
+                ok: (200..=299).contains(&status),
                 status,
                 headers: header_text,
                 text,
@@ -805,7 +913,7 @@ async fn fetch_with_scopes(request: PendingFetch) -> FetchResult {
             FetchResult {
                 id,
                 generation,
-                ok: false,
+                ok: (200..=299).contains(&status),
                 status,
                 headers: header_text,
                 text: String::new(),
@@ -915,6 +1023,68 @@ mod tests {
         // queued request.
         assert_eq!(attribute(&page, "data-r"), Some("rejected".to_string()));
         assert!(take_pending().is_empty());
+    }
+
+    #[test]
+    fn an_invalid_credentials_value_rejects_the_promise_without_asking_the_network() {
+        let page = page_at(
+            "https://example.test/",
+            "fetch('https://example.test/x', {credentials: 'always'}).then(
+                 function () { document.getElementById('out').setAttribute('data-r', 'resolved'); },
+                 function (e) {
+                     document.getElementById('out').setAttribute('data-r', 'rejected');
+                     document.getElementById('out').setAttribute('data-m', e && e.message);
+                 }
+             );",
+        );
+        // Same shape as an invalid method: the call returns a promise that
+        // is already rejected, and nothing is queued for the network.
+        assert_eq!(attribute(&page, "data-r"), Some("rejected".to_string()));
+        assert_eq!(
+            attribute(&page, "data-m"),
+            Some("not a valid credentials value".to_string())
+        );
+        assert!(take_pending().is_empty());
+    }
+
+    #[test]
+    fn an_invalid_mode_value_rejects_the_promise_without_asking_the_network() {
+        let page = page_at(
+            "https://example.test/",
+            "fetch('https://example.test/x', {mode: 'elsewhere'}).then(
+                 function () { document.getElementById('out').setAttribute('data-r', 'resolved'); },
+                 function (e) {
+                     document.getElementById('out').setAttribute('data-r', 'rejected');
+                     document.getElementById('out').setAttribute('data-m', e && e.message);
+                 }
+             );",
+        );
+        assert_eq!(attribute(&page, "data-r"), Some("rejected".to_string()));
+        assert_eq!(
+            attribute(&page, "data-m"),
+            Some("not a valid mode value".to_string())
+        );
+        assert!(take_pending().is_empty());
+    }
+
+    #[test]
+    fn valid_credentials_and_mode_values_reach_the_request() {
+        let _page = page_at(
+            "https://example.test/",
+            "fetch('https://example.test/x', {credentials: 'omit', mode: 'no-cors'});
+             fetch('https://example.test/y', {credentials: 'include', mode: 'same-origin'});
+             fetch('https://example.test/z');",
+        );
+        let pending = take_pending();
+        assert_eq!(pending.len(), 3);
+        assert_eq!(pending[0].credentials, Credentials::Omit);
+        assert_eq!(pending[0].mode, FetchMode::NoCors);
+        assert_eq!(pending[1].credentials, Credentials::Include);
+        assert_eq!(pending[1].mode, FetchMode::SameOrigin);
+        // The defaults stay as a browser's: `same-origin` credentials and
+        // `cors` mode.
+        assert_eq!(pending[2].credentials, Credentials::SameOrigin);
+        assert_eq!(pending[2].mode, FetchMode::Cors);
     }
 
     #[test]
@@ -1159,8 +1329,19 @@ mod tests {
         assert!(second > first);
     }
 
-    /// One request served once: the request text comes back for inspection.
+    /// One request served once with a 200: the request text comes back for
+    /// inspection.
     async fn serve_once(listener: tokio::net::TcpListener, extra_headers: &str) -> String {
+        serve_with_status(listener, "200 OK", extra_headers).await
+    }
+
+    /// One request served once with a chosen status line, so a test can ask
+    /// what an answer with an error status looks like.
+    async fn serve_with_status(
+        listener: tokio::net::TcpListener,
+        status_line: &str,
+        extra_headers: &str,
+    ) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let (mut socket, _) = listener.accept().await.expect("accept");
@@ -1178,13 +1359,12 @@ mod tests {
         }
         let body = b"the answer";
         let response = format!(
-            "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\n{extra_headers}content-length: {}\r\n\r\n",
+            "HTTP/1.1 {status_line}\r\ncontent-type: text/plain\r\n{extra_headers}content-length: {}\r\n\r\n",
             body.len()
         );
         socket.write_all(response.as_bytes()).await.expect("write");
         socket.write_all(body).await.expect("write");
         socket.flush().await.expect("flush");
-        String::from_utf8_lossy(&request).into_owned();
         String::from_utf8_lossy(&request).into_owned()
     }
 
@@ -1226,6 +1406,8 @@ mod tests {
                 url: format!("http://{named_addr}/"),
                 headers: vec![],
                 body: None,
+                credentials: Credentials::default(),
+                mode: FetchMode::default(),
             },
             tx,
         )
@@ -1253,6 +1435,8 @@ mod tests {
                 url: format!("http://{wildcard_addr}/"),
                 headers: vec![],
                 body: None,
+                credentials: Credentials::default(),
+                mode: FetchMode::default(),
             },
             tx,
         )
@@ -1277,6 +1461,8 @@ mod tests {
                 url: format!("http://{quiet_addr}/"),
                 headers: vec![],
                 body: None,
+                credentials: Credentials::default(),
+                mode: FetchMode::default(),
             },
             tx,
         )
@@ -1348,6 +1534,8 @@ mod tests {
                 url: format!("http://{first_addr}/start"),
                 headers: vec![],
                 body: None,
+                credentials: Credentials::default(),
+                mode: FetchMode::default(),
             },
             tx,
         )
@@ -1361,5 +1549,193 @@ mod tests {
         assert!(result.error.is_some());
 
         redirect_server.await.expect("redirect server");
+    }
+
+    #[tokio::test]
+    async fn an_error_status_resolves_with_ok_false() {
+        let not_found = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let server_error = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let not_found_addr = not_found.local_addr().expect("local address");
+        let server_error_addr = server_error.local_addr().expect("local address");
+
+        let not_found_server = tokio::spawn(serve_with_status(not_found, "404 Not Found", ""));
+        let server_error_server =
+            tokio::spawn(serve_with_status(server_error, "500 Internal Server Error", ""));
+
+        // An error status is an answer, not a network failure: the promise
+        // resolves, and `ok` says the status is out of the 200s.
+        let (tx, rx) = std::sync::mpsc::channel();
+        perform(
+            PendingFetch {
+                id: 1,
+                generation: current_generation(),
+                page_url: format!("http://{not_found_addr}/"),
+                csp: None,
+                method: "GET".to_string(),
+                url: format!("http://{not_found_addr}/missing"),
+                headers: vec![],
+                body: None,
+                credentials: Credentials::default(),
+                mode: FetchMode::default(),
+            },
+            tx,
+        )
+        .await;
+        let result = rx.try_recv().expect("a result");
+        assert!(!result.ok, "404 is not a success");
+        assert_eq!(result.status, 404);
+        assert_eq!(result.text, "the answer");
+        assert!(result.error.is_none());
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        perform(
+            PendingFetch {
+                id: 2,
+                generation: current_generation(),
+                page_url: format!("http://{server_error_addr}/"),
+                csp: None,
+                method: "GET".to_string(),
+                url: format!("http://{server_error_addr}/boom"),
+                headers: vec![],
+                body: None,
+                credentials: Credentials::default(),
+                mode: FetchMode::default(),
+            },
+            tx,
+        )
+        .await;
+        let result = rx.try_recv().expect("a result");
+        assert!(!result.ok, "500 is not a success");
+        assert_eq!(result.status, 500);
+        assert!(result.error.is_none());
+
+        not_found_server.await.expect("not found server");
+        server_error_server.await.expect("server error server");
+    }
+
+    #[tokio::test]
+    async fn no_cors_mode_goes_out_whatever_the_answer_says() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("local address");
+        // No `Access-Control-Allow-Origin` at all: under the default `cors`
+        // mode this answer would be refused, but `no-cors` skips the gate.
+        let server = tokio::spawn(serve_once(listener, ""));
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        perform(
+            PendingFetch {
+                id: 1,
+                generation: current_generation(),
+                page_url: "http://example.test/".to_string(),
+                csp: None,
+                method: "GET".to_string(),
+                url: format!("http://{addr}/"),
+                headers: vec![],
+                body: None,
+                credentials: Credentials::default(),
+                mode: FetchMode::NoCors,
+            },
+            tx,
+        )
+        .await;
+        let result = rx.try_recv().expect("a result");
+        assert!(result.ok, "no-cors skips the CORS gate");
+        assert_eq!(result.status, 200);
+        assert_eq!(result.text, "the answer");
+
+        server.await.expect("server");
+    }
+
+    #[tokio::test]
+    async fn same_origin_mode_refuses_a_cross_origin_answer_even_when_named() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("local address");
+        let server = tokio::spawn(serve_once(
+            listener,
+            "access-control-allow-origin: http://example.test\r\n",
+        ));
+
+        // `same-origin` mode reads only a same-origin answer: the server
+        // naming the page's origin does not make this one readable.
+        let (tx, rx) = std::sync::mpsc::channel();
+        perform(
+            PendingFetch {
+                id: 1,
+                generation: current_generation(),
+                page_url: "http://example.test/".to_string(),
+                csp: None,
+                method: "GET".to_string(),
+                url: format!("http://{addr}/"),
+                headers: vec![],
+                body: None,
+                credentials: Credentials::default(),
+                mode: FetchMode::SameOrigin,
+            },
+            tx,
+        )
+        .await;
+        let result = rx.try_recv().expect("a result");
+        assert!(
+            !result.ok,
+            "same-origin mode must not read a cross-origin answer"
+        );
+        assert_eq!(result.status, 0);
+        assert!(result.error.is_some());
+
+        server.await.expect("server");
+    }
+
+    #[tokio::test]
+    async fn omit_credentials_sends_no_jar_and_accepts_a_wildcard_share() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("local address");
+        let server = tokio::spawn(serve_once(
+            listener,
+            "access-control-allow-origin: *\r\nset-cookie: session=abc; path=/\r\n",
+        ));
+
+        // `omit` asked for no part in the cookie jar: the request goes out
+        // without it — so a `*` share is allowed, where the credentialed
+        // default refuses — and the answer's `Set-Cookie` is not saved.
+        let (tx, rx) = std::sync::mpsc::channel();
+        perform(
+            PendingFetch {
+                id: 1,
+                generation: current_generation(),
+                page_url: "http://example.test/".to_string(),
+                csp: None,
+                method: "GET".to_string(),
+                url: format!("http://{addr}/"),
+                headers: vec![],
+                body: None,
+                credentials: Credentials::Omit,
+                mode: FetchMode::default(),
+            },
+            tx,
+        )
+        .await;
+        let result = rx.try_recv().expect("a result");
+        assert!(
+            result.ok,
+            "a request that carried no credentials may read a `*` share"
+        );
+        assert_eq!(result.status, 200);
+        assert_eq!(result.text, "the answer");
+
+        let request = server.await.expect("server");
+        assert!(
+            !request.to_ascii_lowercase().contains("cookie:"),
+            "an omit request must not carry the cookie jar"
+        );
     }
 }
