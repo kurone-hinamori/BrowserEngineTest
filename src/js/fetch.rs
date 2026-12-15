@@ -7,14 +7,16 @@
 //! answer comes back on the frame clock, resolving or rejecting the
 //! promise then — never in the middle of a script that is already running.
 //!
-//! The request goes through the client its `credentials` mode asks for:
-//! [`crate::network::xhr_client_for`] — the browser's standard headers and
-//! the process-wide cookie jar — or the jar-less
-//! [`crate::network::anon_client_for`] for `omit`. Redirects are walked
-//! one hop at a time here rather than by the HTTP client, so that every hop
-//! passes the same scope checks the document's own request did. Nothing
-//! here is a way around a site: the URL scoping rules are the same ones the
-//! rest of the network layer applies.
+//! The request goes through the client its `credentials` mode asks for,
+//! hop by hop: [`crate::network::xhr_client_for`] — the browser's standard
+//! headers and the process-wide cookie jar — for the same-origin hops a
+//! credentialed request carries the jar on, and the jar-less
+//! [`crate::network::fetch_client_for`] for `omit` hops and for the
+//! cross-origin hops of a default-credentials request, which carry nothing.
+//! Redirects are walked one hop at a time here rather than by the HTTP
+//! client, so that every hop passes the same scope checks the document's own
+//! request did. Nothing here is a way around a site: the URL scoping rules
+//! are the same ones the rest of the network layer applies.
 
 use std::cell::RefCell;
 use std::time::Duration;
@@ -281,6 +283,24 @@ fn check_url(
     }
 }
 
+/// Whether a hop of this request goes out without the cookie jar.
+///
+/// The same question in two places: which client the hop loop sends a hop
+/// with, and which CORS rule the answer is judged by. `omit` never carries
+/// the jar; `include` always does; the default `same-origin` mode carries
+/// the jar only while the hop is same-origin as the page — a cross-origin
+/// hop would carry the jar's cookies to another origin, which no
+/// credentials mode asks for. A hop that went out without credentials may
+/// be satisfied by a `*` answer; a hop that carried the jar must be named
+/// exactly.
+fn hop_anonymous(credentials: Credentials, page_url: &str, url: &str) -> bool {
+    match credentials {
+        Credentials::Omit => true,
+        Credentials::Include => false,
+        Credentials::SameOrigin => !same_origin(page_url, url),
+    }
+}
+
 /// Put `fetch` on the window.
 pub fn install(context: &mut Context) -> JsResult<()> {
     let realm = context.realm().clone();
@@ -378,6 +398,32 @@ fn fetch_native(args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
                     let _ = resolvers.reject.call(&JsValue::undefined(), &[error], ctx);
                     return Ok(JsValue::from(promise));
                 }
+            }
+        }
+    }
+
+    // A `same-origin` mode request to another origin is refused before it
+    // is queued: the request may not go out at all. The answer would be
+    // refused at the CORS gate anyway, but asking the network for an answer
+    // that can never be read is not what the mode is for. The promise comes
+    // back already rejected, the way the invalid method below does. A page
+    // with no document URL skips the check — there is no origin to compare
+    // against — and the gate on the answer still refuses it.
+    if mode == FetchMode::SameOrigin {
+        let page_url = PAGE_URL.with(|page| page.borrow().clone());
+        if !page_url.is_empty() {
+            let resolved = crate::network::resolve_url(&page_url, &requested);
+            if !crate::network::security::same_origin(&page_url, &resolved) {
+                let (promise, resolvers) = JsPromise::new_pending(ctx);
+                let error = JsValue::from(
+                    JsNativeError::typ()
+                        .with_message(format!(
+                            "a same-origin mode request to another origin is refused: {requested}"
+                        ))
+                        .to_opaque(ctx),
+                );
+                let _ = resolvers.reject.call(&JsValue::undefined(), &[error], ctx);
+                return Ok(JsValue::from(promise));
             }
         }
     }
@@ -800,10 +846,13 @@ async fn fetch_with_scopes(request: PendingFetch) -> FetchResult {
     };
     let mut hops = 0usize;
     let response = loop {
-        // `omit` asks for no part in the cookie jar, so the request goes
-        // out on the jar-less client; everything else carries the jar.
-        let client = if credentials == Credentials::Omit {
-            crate::network::anon_client_for(&url)
+        // The jar rides only on the hops [`hop_anonymous`] says the
+        // request's `credentials` mode allows it on. The jar-less client
+        // follows no redirect on its own, so every hop is examined here;
+        // the jar-carrying client is for the hops a credentialed request
+        // is allowed to carry the jar on.
+        let client = if hop_anonymous(credentials, &request.page_url, &url) {
+            crate::network::fetch_client_for(&url)
         } else {
             crate::network::xhr_client_for(&url)
         };
@@ -853,10 +902,12 @@ async fn fetch_with_scopes(request: PendingFetch) -> FetchResult {
     // - `no-cors` skips the check; the request goes out whatever the
     //   answer's origin says.
     // - `same-origin` reads only a same-origin answer.
-    // - `cors` (the default) goes through the CORS gate. A request that
-    //   carried the cookie jar must be named exactly — `*` is refused, as
-    //   in a browser — while `omit` sent no credentials, so `*` is a
-    //   share.
+    // - `cors` (the default) goes through the CORS gate. A hop that
+    //   carried the cookie jar — `include` anywhere, `same-origin` on a
+    //   same-origin hop — must be named exactly — `*` is refused, as in a
+    //   browser. A hop that went out without credentials — `omit`
+    //   anywhere, and every cross-origin hop of a `same-origin` request —
+    //   can be satisfied by `*`, because it carried nothing to protect.
     let allow_origin = headers
         .get("access-control-allow-origin")
         .and_then(|value| value.to_str().ok())
@@ -865,7 +916,7 @@ async fn fetch_with_scopes(request: PendingFetch) -> FetchResult {
         FetchMode::NoCors => true,
         FetchMode::SameOrigin => same_origin(&request.page_url, &url),
         FetchMode::Cors => {
-            if credentials == Credentials::Omit {
+            if hop_anonymous(credentials, &request.page_url, &url) {
                 cors_allows_anonymous(&request.page_url, &url, allow_origin.as_deref())
             } else {
                 cors_allows(&request.page_url, &url, allow_origin.as_deref())
@@ -1369,6 +1420,174 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn omit_walks_a_cross_origin_redirect_with_checks_at_every_hop() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let refused = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let refused_target = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let refused_addr = refused.local_addr().expect("local address");
+        let refused_target_addr = refused_target.local_addr().expect("local address");
+
+        // `connect-src 'self'` names only the first server's origin. A
+        // redirect hop to another origin must be examined at the hop
+        // itself even with `credentials: 'omit'` — the request carries
+        // nothing the page would notice, but a hop the page never asked
+        // for must not pass unexamined. If the client followed the
+        // redirect on its own, the second server's `*` share would have
+        // made the answer readable.
+        let refused_server = tokio::spawn(async move {
+            let (mut socket, _) = refused.accept().await.expect("accept");
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                let n = socket.read(&mut chunk).await.expect("read");
+                if n == 0 {
+                    break;
+                }
+                request.extend_from_slice(&chunk[..n]);
+                if request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let response = format!(
+                "HTTP/1.1 302 Found\r\nlocation: http://{refused_target_addr}/leak\r\ncontent-length: 0\r\n\r\n"
+            );
+            socket.write_all(response.as_bytes()).await.expect("write");
+            socket.flush().await.expect("flush");
+        });
+        // If the hop had been followed on the client's own, the second
+        // server would hear from it; the notification says whether it
+        // ever did.
+        let (target_heard_tx, mut target_heard_rx) = tokio::sync::oneshot::channel::<()>();
+        // Not awaited: if the hop were ever followed this task would
+        // answer, and the `target_heard_rx` check below is what catches
+        // it. It is left running so a regression is observable rather
+        // than deadlocked.
+        let _target_server = tokio::spawn(async move {
+            let (mut socket, _) = refused_target.accept().await.expect("accept");
+            let _ = target_heard_tx.send(());
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                let n = socket.read(&mut chunk).await.expect("read");
+                if n == 0 {
+                    break;
+                }
+                request.extend_from_slice(&chunk[..n]);
+                if request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let response = "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\n\
+access-control-allow-origin: *\r\ncontent-length: 10\r\n\r\nthe answer";
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.flush().await;
+        });
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        perform(
+            PendingFetch {
+                id: 1,
+                generation: current_generation(),
+                page_url: format!("http://{refused_addr}/"),
+                csp: Some(Csp::parse(&["connect-src 'self'".to_string()])),
+                method: "GET".to_string(),
+                url: format!("http://{refused_addr}/start"),
+                headers: vec![],
+                body: None,
+                credentials: Credentials::Omit,
+                mode: FetchMode::default(),
+            },
+            tx,
+        )
+        .await;
+        let result = rx.try_recv().expect("a result");
+        assert!(
+            !result.ok,
+            "an omit redirect out of connect-src must be refused at the hop"
+        );
+        assert_eq!(result.status, 0);
+        assert!(result.error.is_some());
+        assert!(
+            target_heard_rx.try_recv().is_err(),
+            "the refused hop's target must never be reached"
+        );
+        refused_server.await.expect("redirect server");
+
+        // With no policy in the way, the same omit fetch walks the
+        // redirect itself — every hop examined, every hop allowed — and
+        // the CORS gate judges the answer against the FINAL url, where
+        // the `*` share is a valid anonymous share.
+        let walked = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let walked_target = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let walked_addr = walked.local_addr().expect("local address");
+        let walked_target_addr = walked_target.local_addr().expect("local address");
+
+        let walked_server = tokio::spawn(async move {
+            let (mut socket, _) = walked.accept().await.expect("accept");
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                let n = socket.read(&mut chunk).await.expect("read");
+                if n == 0 {
+                    break;
+                }
+                request.extend_from_slice(&chunk[..n]);
+                if request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let response = format!(
+                "HTTP/1.1 302 Found\r\nlocation: http://{walked_target_addr}/final\r\ncontent-length: 0\r\n\r\n"
+            );
+            socket.write_all(response.as_bytes()).await.expect("write");
+            socket.flush().await.expect("flush");
+            String::from_utf8_lossy(&request).into_owned()
+        });
+        let walked_target_server =
+            tokio::spawn(serve_once(walked_target, "access-control-allow-origin: *\r\n"));
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        perform(
+            PendingFetch {
+                id: 2,
+                generation: current_generation(),
+                page_url: format!("http://{walked_addr}/"),
+                csp: None,
+                method: "GET".to_string(),
+                url: format!("http://{walked_addr}/start"),
+                headers: vec![],
+                body: None,
+                credentials: Credentials::Omit,
+                mode: FetchMode::default(),
+            },
+            tx,
+        )
+        .await;
+        let result = rx.try_recv().expect("a result");
+        assert!(result.ok, "an allowed omit redirect must be followed");
+        assert_eq!(result.status, 200);
+        assert_eq!(result.text, "the answer");
+        assert_eq!(
+            result.url,
+            format!("http://{walked_target_addr}/final"),
+            "the answer is judged against the final url"
+        );
+        assert!(result.error.is_none());
+
+        walked_server.await.expect("redirect server");
+        walked_target_server.await.expect("target server");
+    }
+
+    #[tokio::test]
     async fn a_cross_origin_answer_is_readable_only_when_the_origin_is_named() {
         let named = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -1384,8 +1603,8 @@ mod tests {
         let quiet_addr = quiet.local_addr().expect("local address");
 
         // The named server also sets a cookie: the Response's headers must
-        // not expose it. The wildcard server does too — the point is that
-        // the request carried the cookie jar, so `*` is not a share.
+        // not expose it. The wildcard request carries the cookie jar
+        // (`credentials: 'include'`), so `*` is not a share it may read.
         let named_server = tokio::spawn(serve_once(
             named,
             "access-control-allow-origin: http://example.test\r\nset-cookie: session=abc; path=/\r\n",
@@ -1435,7 +1654,7 @@ mod tests {
                 url: format!("http://{wildcard_addr}/"),
                 headers: vec![],
                 body: None,
-                credentials: Credentials::default(),
+                credentials: Credentials::Include,
                 mode: FetchMode::default(),
             },
             tx,
@@ -1736,6 +1955,176 @@ mod tests {
         assert!(
             !request.to_ascii_lowercase().contains("cookie:"),
             "an omit request must not carry the cookie jar"
+        );
+    }
+
+    #[tokio::test]
+    async fn default_credentials_carry_no_cookie_across_the_origin_line() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("local address");
+        let server = tokio::spawn(serve_once(
+            listener,
+            "access-control-allow-origin: http://example.test\r\n",
+        ));
+
+        // The jar holds a cookie for the destination's host. The default
+        // `same-origin` credentials carry the jar only while the hop is
+        // same-origin as the page, so this cross-origin hop goes out on the
+        // jar-less client: the seeded cookie must not ride along, and it
+        // stays in the jar for the same-origin requests it was meant for.
+        let target = reqwest::Url::parse(&format!("http://{addr}/")).expect("a valid URL");
+        crate::network::cookie_jar().add_cookie_str("b_seeded_seen=yes; Path=/", &target);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        perform(
+            PendingFetch {
+                id: 1,
+                generation: current_generation(),
+                page_url: "http://example.test/".to_string(),
+                csp: None,
+                method: "GET".to_string(),
+                url: format!("http://{addr}/"),
+                headers: vec![],
+                body: None,
+                credentials: Credentials::default(),
+                mode: FetchMode::default(),
+            },
+            tx,
+        )
+        .await;
+        let result = rx.try_recv().expect("a result");
+        assert!(
+            result.ok,
+            "the named share must let the answer through: {:?}",
+            result.error
+        );
+        assert_eq!(result.status, 200);
+
+        let request = server.await.expect("server");
+        assert!(
+            !request.to_ascii_lowercase().contains("cookie:"),
+            "a default-credentials request must not carry the jar to another origin"
+        );
+        assert!(
+            crate::network::cookie_jar()
+                .document_cookie(&target)
+                .contains("b_seeded_seen=yes"),
+            "the seeded cookie belongs to the jar and must survive the fetch"
+        );
+    }
+
+    #[tokio::test]
+    async fn omit_never_sends_a_seeded_cookie_and_never_saves_the_answers() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("local address");
+        let server = tokio::spawn(serve_once(
+            listener,
+            "access-control-allow-origin: *\r\nset-cookie: c_answered=no; Path=/\r\n",
+        ));
+
+        // The jar holds a cookie for the destination's host, and the answer
+        // tries to plant another. `omit` takes no part in the jar in either
+        // direction: the seeded cookie must not ride out, and the answer's
+        // `Set-Cookie` must not be saved.
+        let target = reqwest::Url::parse(&format!("http://{addr}/")).expect("a valid URL");
+        crate::network::cookie_jar().add_cookie_str("c_seeded_seen=yes; Path=/", &target);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        perform(
+            PendingFetch {
+                id: 1,
+                generation: current_generation(),
+                page_url: "http://example.test/".to_string(),
+                csp: None,
+                method: "GET".to_string(),
+                url: format!("http://{addr}/"),
+                headers: vec![],
+                body: None,
+                credentials: Credentials::Omit,
+                mode: FetchMode::default(),
+            },
+            tx,
+        )
+        .await;
+        let result = rx.try_recv().expect("a result");
+        assert!(
+            result.ok,
+            "a request that carried no credentials may read a `*` share: {:?}",
+            result.error
+        );
+        assert_eq!(result.status, 200);
+
+        let request = server.await.expect("server");
+        assert!(
+            !request.to_ascii_lowercase().contains("cookie:"),
+            "an omit request must not carry the jar, seeded or not"
+        );
+        assert!(
+            !crate::network::cookie_jar()
+                .document_cookie(&target)
+                .contains("c_answered"),
+            "an omit answer's Set-Cookie must not reach the jar"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_cross_origin_answer_leaves_no_cookie_in_the_jar() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("local address");
+        let server = tokio::spawn(serve_once(
+            listener,
+            "access-control-allow-origin: http://elsewhere.test\r\nset-cookie: d_refused=no; Path=/\r\n",
+        ));
+
+        // The answer names a different origin, so the CORS gate refuses it.
+        // The hop went out on the jar-less client — a default-credentials
+        // request carries nothing across the origin line — so the answer's
+        // `Set-Cookie` has no jar to land in, refused or not. The request
+        // itself still went out: the gate judges the answer, not the asking.
+        let target = reqwest::Url::parse(&format!("http://{addr}/")).expect("a valid URL");
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        perform(
+            PendingFetch {
+                id: 1,
+                generation: current_generation(),
+                page_url: "http://example.test/".to_string(),
+                csp: None,
+                method: "GET".to_string(),
+                url: format!("http://{addr}/"),
+                headers: vec![],
+                body: None,
+                credentials: Credentials::default(),
+                mode: FetchMode::default(),
+            },
+            tx,
+        )
+        .await;
+        let result = rx.try_recv().expect("a result");
+        assert!(!result.ok);
+        assert_eq!(result.status, 0);
+        let error = result.error.expect("a rejection reason");
+        assert!(
+            error.contains("was not shared with this origin"),
+            "the refusal must say the answer was not shared, got: {error}"
+        );
+
+        let request = server.await.expect("server");
+        assert!(
+            request.to_ascii_lowercase().contains("get /"),
+            "the refused request must still have gone out"
+        );
+        assert!(
+            !crate::network::cookie_jar()
+                .document_cookie(&target)
+                .contains("d_refused"),
+            "a refused answer's Set-Cookie must not reach the jar"
         );
     }
 }
