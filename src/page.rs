@@ -740,6 +740,35 @@ impl Page {
         self.recompute_with_hover(&[]);
     }
 
+    /// Run one observer pump: deliver queued mutation records and changed
+    /// intersection / resize states to their callbacks.
+    ///
+    /// `scroll` is the document's current scroll offset, used to place the
+    /// IntersectionObserver root (the viewport) in document coordinates;
+    /// `None` means the viewport at the origin. Returns whether any callback
+    /// ran, so the caller can relayout when the DOM may have changed.
+    pub fn pump_observers(&mut self, scroll: Option<(f32, f32)>) -> bool {
+        // No observations and no queued records: nothing can be delivered, so
+        // skip the activation the pump would otherwise force.
+        if crate::js::observers::nothing_to_pump() {
+            return false;
+        }
+        self.make_active();
+        let delivered = crate::js::observers::pump(
+            &mut self.js_context,
+            &self.arena,
+            &self.layout_root,
+            scroll,
+            self.view_width,
+            self.view_height,
+        );
+        // A callback is script like any other and may have changed the DOM.
+        if delivered {
+            self.recompute_with_hover(&[]);
+        }
+        delivered
+    }
+
     /// The document embedded in a given element, if one has been loaded.
     pub fn frame(&self, dom_node_id: u32) -> Option<&Page> {
         self.frames.get(&dom_node_id).map(|page| page.as_ref())

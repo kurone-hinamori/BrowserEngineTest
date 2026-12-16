@@ -426,7 +426,7 @@ fn get_node_id_from_this(this: &JsValue, context: &mut Context) -> Option<u32> {
 }
 
 /// Creates a JavaScript `Element` object wrapping a DOM node ID.
-fn create_element_object(context: &mut Context, node_id: u32) -> JsResult<boa_engine::JsObject> {
+pub(crate) fn create_element_object(context: &mut Context, node_id: u32) -> JsResult<boa_engine::JsObject> {
     // Style object
     let style_obj = ObjectInitializer::new(context)
         .property(
