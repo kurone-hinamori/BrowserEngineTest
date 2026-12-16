@@ -736,6 +736,11 @@ static ANON_INSECURE_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
 
 /// The anonymous client for this URL: the verifying-or-exception choice
 /// [`client_for`] makes, without the cookie jar. See [`ANON_HTTP_CLIENT`].
+///
+/// The choice is made once, before the request is sent, and redirects do not
+/// change it: reqwest follows them on the same jar-less client, so the
+/// anonymous path never falls back to the credentialed [`client_for`] midway
+/// through a fetch. See [`fetch_cors`].
 pub fn anon_client_for(url: &str) -> &'static reqwest::Client {
     match security::host_of(url) {
         Some(host) if security::has_cert_exception(&host) => {
@@ -835,6 +840,11 @@ pub fn fetch_client_for(url: &str) -> &'static reqwest::Client {
 /// carries no credentials across the origin line, so a `*` answer is as good
 /// as an exact one. To match, the request goes through the jar-less
 /// [`anon_client_for`] — the gate is only sound while nothing is sent with it.
+/// Redirects stay anonymous for the whole walk: reqwest follows them on the
+/// same jar-less client, so no hop sends or stores a cookie, and the gate runs
+/// against the final URL. The anonymous path never falls back to the
+/// credentialed [`client_for`] midway — that would put session cookies on a
+/// request the `*` gate already approved.
 /// A credentialed request — an XHR, say — must be named exactly; see
 /// [`security::cors_allows`].
 pub async fn fetch_cors(
@@ -1731,6 +1741,126 @@ mod tests {
             !cookies_for(jar, &format!("http://{addr}/")).contains("anonstored"),
             "an anonymous fetch must not store a Set-Cookie"
         );
+    }
+
+    /// The anonymous fetch must not fall back to a credentialed client when a
+    /// redirect is involved: reqwest follows the 3xx on the same jar-less
+    /// client it started with, so the walk stays anonymous end to end — no hop
+    /// sends the jar's cookie, and no `Set-Cookie` on any hop reaches the jar.
+    #[tokio::test]
+    async fn an_anonymous_redirect_stays_anonymous_on_every_hop() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind a local port");
+        let addr = listener.local_addr().expect("local address");
+        let url = format!("http://{addr}/start");
+        let final_url = format!("http://{addr}/final");
+
+        // A cookie the shared jar holds for this origin: a credentialed walk
+        // would send it on the first request; the anonymous one must not.
+        let jar = cookie_jar();
+        jar.add_cookie_str(
+            "anonredir=yes; Path=/",
+            &format!("http://{addr}/").parse().expect("a valid URL"),
+        );
+
+        let server = tokio::spawn(async move {
+            async fn request_of(socket: &mut tokio::net::TcpStream) -> String {
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 1024];
+                loop {
+                    let n = socket.read(&mut chunk).await.expect("read");
+                    if n == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&chunk[..n]);
+                    if request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                String::from_utf8_lossy(&request).into_owned()
+            }
+
+            // Hop 1: a redirect that also tries to store a cookie.
+            let (mut socket, _) = listener.accept().await.expect("accept hop 1");
+            let first = request_of(&mut socket).await;
+            let response = format!(
+                "HTTP/1.1 302 Found\r\n\
+                 location: {final_url}\r\n\
+                 set-cookie: anonredirstored=1; Path=/\r\n\
+                 content-length: 0\r\n\
+                 connection: close\r\n\r\n"
+            );
+            socket.write_all(response.as_bytes()).await.expect("write");
+            socket.flush().await.expect("flush");
+            drop(socket);
+
+            // Hop 2: the answer, with a `*` the anonymous gate accepts.
+            let (mut socket, _) = listener.accept().await.expect("accept hop 2");
+            let second = request_of(&mut socket).await;
+            let body = b"fontbytes";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\n\
+                 access-control-allow-origin: *\r\n\
+                 content-length: {}\r\n\
+                 connection: close\r\n\r\n",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.expect("write");
+            socket.write_all(body).await.expect("write body");
+            socket.flush().await.expect("flush");
+            (first, second)
+        });
+
+        let bytes = fetch_cors(&url, "http://elsewhere.test/", std::time::Duration::from_secs(10))
+            .await
+            .expect("a `*` answer must let the redirected anonymous fetch through");
+        assert_eq!(bytes, b"fontbytes");
+
+        let (first, second) = server.await.expect("server task");
+        for (hop, request) in [("first", &first), ("redirected", &second)] {
+            assert!(
+                !request
+                    .lines()
+                    .any(|line| line.to_ascii_lowercase().starts_with("cookie:")),
+                "the anonymous fetch must carry no cookie on the {hop} request, got:\n{request}"
+            );
+        }
+        assert!(
+            second
+                .lines()
+                .any(|line| line.to_ascii_lowercase().starts_with("get /final")),
+            "the client must actually have followed the redirect, got:\n{second}"
+        );
+
+        // Neither hop's Set-Cookie may land in the jar: an anonymous fetch is
+        // not part of the browsing session, redirected or not.
+        assert!(
+            !cookies_for(jar, &format!("http://{addr}/")).contains("anonredirstored"),
+            "an anonymous fetch must not store a Set-Cookie, even across redirects"
+        );
+    }
+
+    /// The anonymous path picks the jar-less client up front and never reaches
+    /// for the credentialed one: the cert-exception choice mirrors
+    /// [`client_for`], but stays on the anonymous side, and the selection is
+    /// stable per URL — a redirect followed on the same client cannot fall
+    /// back to a jar-bearing one midway through a fetch.
+    #[test]
+    fn the_anonymous_client_never_falls_back_to_the_credentialed_one() {
+        let anon = anon_client_for("http://anon-pin.test/font.woff2");
+        assert!(std::ptr::eq(anon, &*ANON_HTTP_CLIENT));
+        assert!(std::ptr::eq(anon, anon_client_for("http://anon-pin.test/other")));
+        assert!(!std::ptr::eq(anon, http_client()));
+        assert!(!std::ptr::eq(anon, &*INSECURE_CLIENT));
+
+        security::add_cert_exception("anon-pin-insecure.test");
+        let anon = anon_client_for("http://anon-pin-insecure.test/font.woff2");
+        assert!(std::ptr::eq(anon, &*ANON_INSECURE_CLIENT));
+        assert!(!std::ptr::eq(anon, http_client()));
+        assert!(!std::ptr::eq(anon, &*INSECURE_CLIENT));
     }
 
     #[test]

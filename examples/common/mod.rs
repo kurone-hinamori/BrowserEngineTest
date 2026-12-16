@@ -119,6 +119,17 @@ fn load_fixture(dir: &str, width: f32, height: f32) -> Page {
     // The app knows where the page came from, and a protocol-relative URL like
     // `//upload.wikimedia.org/...` cannot be resolved without it — so the URL
     // goes into the constructor, where the load events can see it too.
+    //
+    // It is a stand-in, not a claim about the fixture's origin: `wiki_fetch`
+    // freezes any URL into the same wiki.html/wiki.css pair and records which
+    // one only on screen, so a directory cannot say where its markup came
+    // from. This is the URL `wiki_fetch` uses when none is given, which is
+    // right for that default fixture and a stand-in for the rest. The engine
+    // only needs *a* URL here — for resolving relative references and for the
+    // load handlers — and nothing is ever fetched from this address. The
+    // fixtures are static markup, so no construction-time XHR targets it;
+    // were one ever to, it would be a request at this stand-in, not at a real
+    // server.
     Page::new_with_csp(
         &html,
         &css,
