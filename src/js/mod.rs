@@ -2,6 +2,7 @@ pub mod canvas;
 pub mod dom;
 pub mod dragdrop;
 pub mod fetch;
+pub mod microtask;
 pub mod navigator;
 pub mod observers;
 pub mod storage;
@@ -17,6 +18,9 @@ pub fn init_js_engine() -> Context {
     let mut context = Context::default();
     if let Err(e) = dom::init_dom_bindings(&mut context) {
         error!("Failed to initialize DOM bindings: {}", e);
+    }
+    if let Err(e) = microtask::install(&mut context) {
+        error!("Failed to install queueMicrotask bindings: {}", e);
     }
     info!("Initialized Boa JavaScript engine.");
     context
@@ -43,6 +47,9 @@ pub fn init_js_engine_with_arena(arena: dom::SharedArena) -> Context {
     }
     if let Err(e) = timers::install(&mut context) {
         error!("Failed to install timer bindings: {}", e);
+    }
+    if let Err(e) = microtask::install(&mut context) {
+        error!("Failed to install queueMicrotask bindings: {}", e);
     }
     if let Err(e) = xhr::install(&mut context) {
         error!("Failed to install XMLHttpRequest bindings: {}", e);
@@ -100,6 +107,13 @@ pub fn dispatch_event_with_detail(
         }
     };
 
+    // A listener that is `async` (or calls an API answering with a promise)
+    // suspends at its first `await`, leaving the continuation as a job. The
+    // job must run before the dispatch returns, or the page never sees the
+    // rest of its own handler — and `__lastDefaultPrevented` must be read
+    // only after that continuation has had its say.
+    context.run_jobs();
+
     let default_prevented = context
         .eval(Source::from_bytes(b"globalThis.__lastDefaultPrevented"))
         .ok()
@@ -141,6 +155,84 @@ pub fn execute_script(context: &mut Context, script_content: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// boa's async/await works end to end once the job queue is drained:
+    /// `for await...of` over mixed promises and raw values, an async arrow
+    /// function, awaiting a rejected promise inside try/catch, a `.catch`
+    /// chain, and awaiting a non-promise value all behave as the language
+    /// says they should.
+    #[test]
+    fn async_and_await_edges_behave_as_the_language_says() {
+        let mut ctx = init_js_engine();
+        execute_script(
+            &mut ctx,
+            r#"
+            globalThis.probe = {};
+            async function forAwait() {
+                try {
+                    const seen = [];
+                    for await (const x of [Promise.resolve(1), 2, Promise.resolve(3)]) {
+                        seen.push(x);
+                    }
+                    globalThis.probe.forAwait = seen.join(',');
+                } catch (e) { globalThis.probe.forAwait = 'THREW ' + e; }
+            }
+            forAwait();
+            (async (a, b) => a + b)(1, 2).then(v => { globalThis.probe.arrow = v; });
+            async function rejects() {
+                try { await Promise.reject(new Error('nope')); }
+                catch (e) { globalThis.probe.tryCatch = 'caught ' + e.message; }
+                await Promise.reject(new Error('plain')).catch(e => {
+                    globalThis.probe.catchChain = 'caught ' + e.message;
+                });
+                return 'done';
+            }
+            rejects().then(v => { globalThis.probe.rejectsDone = v; });
+            async function nonPromise() {
+                const v = await 42;
+                globalThis.probe.nonPromise = 'await ' + typeof v + ':' + v;
+            }
+            nonPromise();
+            "#,
+        );
+        let out = ctx
+            .eval(Source::from_bytes("JSON.stringify(globalThis.probe)"))
+            .unwrap()
+            .to_string(&mut ctx)
+            .unwrap()
+            .to_std_string_escaped();
+        assert!(out.contains("\"forAwait\":\"1,2,3\""), "{out}");
+        assert!(out.contains("\"arrow\":3"), "{out}");
+        assert!(out.contains("\"tryCatch\":\"caught nope\""), "{out}");
+        assert!(out.contains("\"catchChain\":\"caught plain\""), "{out}");
+        assert!(out.contains("\"rejectsDone\":\"done\""), "{out}");
+        assert!(out.contains("\"nonPromise\":\"await number:42\""), "{out}");
+    }
+
+    /// A listener that is `async` returns at its first `await`, leaving the
+    /// continuation as a job. The dispatch must drain the queue before it
+    /// returns, or the page never sees the rest of its own handler.
+    #[test]
+    fn an_async_listener_continues_within_the_dispatch() {
+        let html = "<html><body><div id='btn'>b</div><div id='out'>x</div><script>\
+                    document.getElementById('btn').addEventListener('click', async function() {\
+                      await Promise.resolve();\
+                      document.getElementById('out').textContent = 'continued';\
+                    });\
+                    </script></body></html>";
+        let mut page = crate::page::Page::new(html, "", 800.0, 600.0);
+        let btn = page.arena.find_by_id("btn").unwrap();
+        let out = page.arena.find_by_id("out").unwrap();
+
+        let outcome = page.dispatch_event_along(&[btn], "click");
+
+        assert_eq!(outcome.fired, 1);
+        assert_eq!(
+            page.arena.get_text_content(out),
+            "continued",
+            "the await continuation must run before the dispatch returns"
+        );
+    }
 
     #[test]
     fn test_js_evaluation() {
