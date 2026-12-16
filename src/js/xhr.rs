@@ -570,6 +570,10 @@ pub fn deliver(context: &mut Context, result: &XhrResult) {
 
     let ready = event_with(context, "readystatechange");
     fire(context, &handle, "onreadystatechange", &ready);
+    // A `readystatechange` handler may have queued a microtask; run it before
+    // the load handler fires, so the page sees microtasks drain between the
+    // two phases, the way the event loop would.
+    context.run_jobs();
     let (kind, name) = if result.ok { ("load", "onload") } else { ("error", "onerror") };
     let done = event_with(context, kind);
     fire(context, &handle, name, &done);

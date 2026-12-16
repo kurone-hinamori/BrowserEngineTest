@@ -13,7 +13,7 @@
 //! must not take a page's pending promise continuations down with it.
 
 use boa_engine::{
-    job::NativeJob, Context, JsError, JsResult, JsValue, NativeFunction, js_string,
+    job::NativeJob, Context, JsError, JsNativeError, JsResult, JsValue, NativeFunction, js_string,
 };
 
 /// Register `queueMicrotask` on the global object and on `window`.
@@ -47,9 +47,12 @@ fn queue_microtask(
         .and_then(|value| value.as_callable())
         .cloned()
         .ok_or_else(|| {
-            JsError::from_opaque(JsValue::from(js_string!(
-                "TypeError: queueMicrotask expects a callable argument"
-            )))
+            // A real TypeError, so `instanceof TypeError` and the `name` /
+            // `message` properties behave the way a browser's do.
+            JsError::from_native(
+                JsNativeError::typ()
+                    .with_message("queueMicrotask expects a callable argument"),
+            )
         })?;
 
     // The job calls the callback with `undefined` as `this` and no arguments,
@@ -157,15 +160,19 @@ mod tests {
     }
 
     #[test]
-    fn a_non_callable_argument_throws_at_the_call() {
+    fn a_non_callable_argument_throws_a_real_type_error() {
         let page = page_with(
             "try { queueMicrotask(42); \
                  document.getElementById('out').setAttribute('data-r', 'no-throw'); \
              } catch (e) { \
-                 document.getElementById('out').setAttribute('data-r', 'threw'); \
+                 document.getElementById('out').setAttribute('data-r', \
+                     (e instanceof TypeError) + ' ' + e.name + ' ' + e.message); \
              }",
         );
-        assert_eq!(attribute(&page, "data-r"), Some("threw".to_string()));
+        assert_eq!(
+            attribute(&page, "data-r"),
+            Some("true TypeError queueMicrotask expects a callable argument".to_string())
+        );
     }
 
     #[test]
@@ -197,5 +204,76 @@ mod tests {
         );
         assert_eq!(attribute(&page, "data-sync"), Some("sync".to_string()));
         assert_eq!(attribute(&page, "data-o"), Some("awaited".to_string()));
+    }
+
+    #[test]
+    fn an_async_timer_handler_finishes_within_its_delivery() {
+        // The handler suspends at its first `await`; the continuation is a
+        // job, and the delivery itself must drain the queue, so the page
+        // sees the finished handler without any further script running.
+        let mut page = page_with(
+            "setTimeout(async function () { \
+                 await null; \
+                 document.getElementById('out').setAttribute('data-o', 'timer-await'); \
+             }, 10);",
+        );
+        let due = crate::js::timers::take_due(
+            std::time::Instant::now() + std::time::Duration::from_millis(20),
+        );
+        assert_eq!(due.len(), 1);
+        page.deliver_timer_callback(&due[0]);
+        assert_eq!(attribute(&page, "data-o"), Some("timer-await".to_string()));
+    }
+
+    #[test]
+    fn an_async_xhr_handler_finishes_within_its_delivery() {
+        // Same shape for XHR: the `onload` handler's `await` continuation
+        // must run while the answer is still being delivered.
+        let mut page = page_with(
+            "var xhr = new XMLHttpRequest(); \
+             xhr.open('GET', 'https://example.test/x'); \
+             xhr.onload = async function () { \
+                 await null; \
+                 document.getElementById('out').setAttribute('data-o', 'xhr-await ' + xhr.status); \
+             }; \
+             xhr.send();",
+        );
+        let id = crate::js::xhr::take_pending()[0].id;
+        page.deliver_xhr_result(&crate::js::xhr::XhrResult {
+            id,
+            generation: crate::js::xhr::current_generation(),
+            ok: true,
+            status: 200,
+            headers: String::new(),
+            text: String::new(),
+        });
+        assert_eq!(attribute(&page, "data-o"), Some("xhr-await 200".to_string()));
+    }
+
+    #[test]
+    fn an_async_websocket_handler_finishes_within_its_delivery() {
+        // And for WebSocket: an `onmessage` handler that awaits must have
+        // its continuation run by the delivery itself.
+        let mut page = Page::new(
+            "<html><body><div id='out'></div></body></html>",
+            "",
+            800.0,
+            600.0,
+        );
+        page.page_url = "http://example.test/".to_string();
+        page.eval_script(
+            "var s = new WebSocket('ws://example.test/live'); \
+             s.onmessage = async function (e) { \
+                 await null; \
+                 document.getElementById('out').setAttribute('data-o', 'socket-await ' + e.data); \
+             };",
+        );
+        let id = crate::js::websocket::take_requested()[0].id;
+        crate::js::websocket::set_ready_state(id, crate::network::websocket::ReadyState::Open);
+        page.deliver_socket_event(
+            id,
+            &crate::network::websocket::SocketEvent::Message("hi".to_string()),
+        );
+        assert_eq!(attribute(&page, "data-o"), Some("socket-await hi".to_string()));
     }
 }
