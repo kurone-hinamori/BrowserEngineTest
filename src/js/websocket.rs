@@ -328,7 +328,47 @@ mod tests {
     use super::*;
     use crate::page::Page;
 
-    fn page_at(url: &str, script: &str) -> Page {
+    /// A test page that clears the socket tables when it is dropped.
+    ///
+    /// Every parked handle object is a `JsObject` into the page's boa
+    /// context, and the context owns the GC heap those handles point at.
+    /// Dropping the page frees that heap, so the handles must be released
+    /// while the context is still alive. `Drop::drop` runs before the `page`
+    /// field is dropped — exactly that point — so the tables are cleared on
+    /// live GC boxes instead of on freed memory.
+    ///
+    /// Without this the handles outlive the heap and their eventual release
+    /// decrements freed memory: a use-after-free that only faults when the
+    /// recycled bytes happen to read as a zero ref-count, which is why it
+    /// surfaced as a rare, order-dependent panic between tests.
+    struct TestPage {
+        page: Page,
+    }
+
+    impl std::ops::Deref for TestPage {
+        type Target = Page;
+        fn deref(&self) -> &Page {
+            &self.page
+        }
+    }
+
+    impl std::ops::DerefMut for TestPage {
+        fn deref_mut(&mut self) -> &mut Page {
+            &mut self.page
+        }
+    }
+
+    impl Drop for TestPage {
+        fn drop(&mut self) {
+            reset();
+        }
+    }
+
+    /// A page at `url` with the script run.
+    ///
+    /// The returned [`TestPage`] clears the socket tables on drop, while its
+    /// context is still alive, so no parked handle outlives the GC heap.
+    fn page_at(url: &str, script: &str) -> TestPage {
         reset();
         set_page_url(url);
         let mut page = Page::new(
@@ -339,7 +379,7 @@ mod tests {
         );
         page.page_url = url.to_string();
         page.eval_script(script);
-        page
+        TestPage { page }
     }
 
     fn attribute(page: &Page, name: &str) -> Option<String> {

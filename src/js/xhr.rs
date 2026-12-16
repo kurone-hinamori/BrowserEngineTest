@@ -774,7 +774,47 @@ mod tests {
     use super::*;
     use crate::page::Page;
 
-    fn page_at(url: &str, script: &str) -> Page {
+    /// A test page that clears the request tables when it is dropped.
+    ///
+    /// Every parked handle object is a `JsObject` into the page's boa
+    /// context, and the context owns the GC heap those handles point at.
+    /// Dropping the page frees that heap, so the handles must be released
+    /// while the context is still alive. `Drop::drop` runs before the `page`
+    /// field is dropped — exactly that point — so the tables are cleared on
+    /// live GC boxes instead of on freed memory.
+    ///
+    /// Without this the handles outlive the heap and their eventual release
+    /// decrements freed memory: a use-after-free that only faults when the
+    /// recycled bytes happen to read as a zero ref-count, which is why it
+    /// surfaced as a rare, order-dependent panic between tests.
+    struct TestPage {
+        page: Page,
+    }
+
+    impl std::ops::Deref for TestPage {
+        type Target = Page;
+        fn deref(&self) -> &Page {
+            &self.page
+        }
+    }
+
+    impl std::ops::DerefMut for TestPage {
+        fn deref_mut(&mut self) -> &mut Page {
+            &mut self.page
+        }
+    }
+
+    impl Drop for TestPage {
+        fn drop(&mut self) {
+            reset();
+        }
+    }
+
+    /// A page at `url` with the script run.
+    ///
+    /// The returned [`TestPage`] clears the request tables on drop, while its
+    /// context is still alive, so no parked handle outlives the GC heap.
+    fn page_at(url: &str, script: &str) -> TestPage {
         reset();
         set_page_url(url);
         let mut page = Page::new(
@@ -785,7 +825,7 @@ mod tests {
         );
         page.page_url = url.to_string();
         page.eval_script(script);
-        page
+        TestPage { page }
     }
 
     fn attribute(page: &Page, name: &str) -> Option<String> {
@@ -1065,12 +1105,14 @@ mod tests {
     fn a_connect_src_policy_blocks_a_fetch() {
         reset();
         set_page_url("https://example.test/");
-        let mut page = Page::new(
-            "<html><body><div id='out'></div></body></html>",
-            "",
-            800.0,
-            600.0,
-        );
+        let mut page = TestPage {
+            page: Page::new(
+                "<html><body><div id='out'></div></body></html>",
+                "",
+                800.0,
+                600.0,
+            ),
+        };
         page.page_url = "https://example.test/".to_string();
         // The policy travels with the document: `make_active` copies it into
         // the XHR scope before any script runs.
@@ -1183,7 +1225,9 @@ mod tests {
             </script>
             </body></html>";
 
-        let page = Page::new_with_csp(html, "", new_url, 800.0, 600.0, &csp);
+        let page = TestPage {
+            page: Page::new_with_csp(html, "", new_url, 800.0, 600.0, &csp),
+        };
 
         // The inline XHR resolved against the *new* document's URL, and it
         // went out carrying the new document's URL and CSP.
@@ -1275,7 +1319,9 @@ mod tests {
             </script>
             </body></html>";
 
-        let page = Page::new_with_csp(html, "", new_url, 800.0, 600.0, &csp);
+        let page = TestPage {
+            page: Page::new_with_csp(html, "", new_url, 800.0, 600.0, &csp),
+        };
 
         // Both page-ready events fired.
         assert_eq!(
@@ -1325,7 +1371,11 @@ mod tests {
 
     #[test]
     fn xhr_ids_keep_climbing_across_pages() {
-        page_at(
+        // Both pages stay alive while their requests are taken: the queued
+        // handles point into each page's GC heap, so the heap must outlive
+        // the take. Dropping a page now clears the tables on drop, which
+        // would empty the queue before `take_pending` saw it.
+        let _first_page = page_at(
             "https://example.test/",
             "var xhr = new XMLHttpRequest();
              xhr.open('GET', 'https://example.test/x');
@@ -1333,7 +1383,7 @@ mod tests {
         );
         let first = take_pending()[0].id;
 
-        page_at(
+        let _second_page = page_at(
             "https://example.test/",
             "var xhr = new XMLHttpRequest();
              xhr.open('GET', 'https://example.test/y');
