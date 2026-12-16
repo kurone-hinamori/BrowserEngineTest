@@ -303,6 +303,11 @@ pub struct ArutoApp {
     /// each request task, the receiver is drained every frame.
     xhr_tx: Option<std::sync::mpsc::Sender<crate::js::xhr::XhrResult>>,
     xhr_rx: Option<std::sync::mpsc::Receiver<crate::js::xhr::XhrResult>>,
+    /// The channel fetch() answers travel back on, mirroring
+    /// `xhr_tx`/`xhr_rx` exactly: fetch has its own queue on the window
+    /// thread, so the two never wait on each other's answers.
+    fetch_tx: Option<std::sync::mpsc::Sender<crate::js::fetch::FetchResult>>,
+    fetch_rx: Option<std::sync::mpsc::Receiver<crate::js::fetch::FetchResult>>,
     /// Files the window manager has handed us, waiting to be delivered to the
     /// page as one drop rather than one per file.
     pending_file_drops: Vec<std::path::PathBuf>,
@@ -609,6 +614,8 @@ impl ArutoApp {
             sockets: crate::network::websocket::SocketManager::new(),
             xhr_tx: None,
             xhr_rx: None,
+            fetch_tx: None,
+            fetch_rx: None,
             pending_file_drops: Vec::new(),
             bookmark_pane_open: true,
             collapsed_bookmark_folders: std::collections::HashSet::new(),
@@ -1876,6 +1883,7 @@ impl ArutoApp {
         // read is scoped to the outgoing one.
         crate::js::timers::reset();
         crate::js::xhr::reset();
+        crate::js::fetch::reset();
         crate::js::websocket::reset();
         crate::js::dom::set_page_url("");
 
@@ -2373,9 +2381,11 @@ impl ArutoApp {
                 // frame's construction.
                 let timers_generation = crate::js::timers::advance_generation();
                 let requests_generation = crate::js::xhr::advance_generation();
+                let fetches_generation = crate::js::fetch::advance_generation();
                 let built = Self::load_framed_document(&url, width, height).await;
                 crate::js::timers::set_generation(timers_generation);
                 crate::js::xhr::set_generation(requests_generation);
+                crate::js::fetch::set_generation(fetches_generation);
                 let Some(mut framed) = built else {
                     continue;
                 };
@@ -2422,6 +2432,8 @@ impl ArutoApp {
         // construction run under the frame's URL too.
         crate::js::xhr::set_page_url(&final_url);
         crate::js::xhr::set_page_csp(Some(&csp));
+        crate::js::fetch::set_page_url(&final_url);
+        crate::js::fetch::set_page_csp(Some(&csp));
         crate::js::websocket::set_page_url(&final_url);
         crate::js::dom::set_page_url(&final_url);
 
@@ -2712,6 +2724,7 @@ impl ArutoApp {
         // The outgoing document's URL and policy are cleared with it.
         crate::js::timers::reset();
         crate::js::xhr::reset();
+        crate::js::fetch::reset();
         crate::js::websocket::reset();
         crate::js::dom::set_page_url("");
 
@@ -2725,6 +2738,8 @@ impl ArutoApp {
         let incoming_url = base_url.unwrap_or("");
         crate::js::xhr::set_page_url(incoming_url);
         crate::js::xhr::set_page_csp(Some(csp));
+        crate::js::fetch::set_page_url(incoming_url);
+        crate::js::fetch::set_page_csp(Some(csp));
         crate::js::websocket::set_page_url(incoming_url);
         crate::js::dom::set_page_url(incoming_url);
 
@@ -3466,6 +3481,7 @@ impl ArutoApp {
         // blank page's scripts inherit nothing from the page being left.
         crate::js::timers::reset();
         crate::js::xhr::reset();
+        crate::js::fetch::reset();
         crate::js::websocket::reset();
         crate::js::dom::set_page_url("");
         let id = self.tab_manager.create_tab();
@@ -3491,6 +3507,7 @@ impl ArutoApp {
         if was_active {
             crate::js::timers::reset();
             crate::js::xhr::reset();
+            crate::js::fetch::reset();
             crate::js::websocket::reset();
             crate::js::dom::set_page_url("");
         }
@@ -4202,6 +4219,50 @@ impl ArutoApp {
             for wanted in pending {
                 log::info!("XMLHttpRequest {} {}", wanted.method, wanted.url);
                 runtime.spawn(crate::js::xhr::perform(wanted, tx.clone()));
+            }
+            changed = true;
+        }
+        changed
+    }
+
+    /// Start the fetch() requests a page queued and deliver the answers that
+    /// have come back — the same frame-clock division [`Self::pump_xhrs`]
+    /// makes, on a channel of its own so a slow XHR never delays a fetch
+    /// answer, or the other way round.
+    fn pump_fetches(&mut self) -> bool {
+        let Some(runtime) = self.tokio_rt.as_ref().map(|rt| rt.handle().clone()) else {
+            return false;
+        };
+
+        let mut changed = false;
+
+        // Answers that came back while the last frame was being drawn.
+        while let Some(receiver) = self.fetch_rx.as_ref() {
+            match receiver.try_recv() {
+                Ok(result) => {
+                    if let Some(page) = self.tab_manager.get_active_tab_page_mut() {
+                        page.deliver_fetch_result(&result);
+                    }
+                    changed = true;
+                }
+                Err(_) => break,
+            }
+        }
+
+        let pending = crate::js::fetch::take_pending();
+        if !pending.is_empty() {
+            if self.fetch_tx.is_none() {
+                let (tx, rx) = std::sync::mpsc::channel();
+                self.fetch_tx = Some(tx);
+                self.fetch_rx = Some(rx);
+            }
+            let tx = self
+                .fetch_tx
+                .clone()
+                .expect("the channel was just made or already held");
+            for wanted in pending {
+                log::info!("fetch {} {}", wanted.method, wanted.url);
+                runtime.spawn(crate::js::fetch::perform(wanted, tx.clone()));
             }
             changed = true;
         }
@@ -4933,6 +4994,7 @@ impl ApplicationHandler for ArutoApp {
                                     if self.tab_manager.active_tab_id() != Some(tab_id) {
                                         crate::js::timers::reset();
                                         crate::js::xhr::reset();
+                                        crate::js::fetch::reset();
                                         crate::js::websocket::reset();
                                         crate::js::dom::set_page_url("");
                                     }
@@ -5526,6 +5588,10 @@ impl ApplicationHandler for ArutoApp {
                     self.recompose();
                 }
 
+                if self.pump_fetches() {
+                    self.recompose();
+                }
+
                 if let Some(ref mut renderer) = self.renderer
                     && let Err(e) = renderer.render()
                 {
@@ -5591,6 +5657,7 @@ impl ApplicationHandler for ArutoApp {
                                     if tabs[next_idx] != current {
                                         crate::js::timers::reset();
                                         crate::js::xhr::reset();
+                                        crate::js::fetch::reset();
                                         crate::js::websocket::reset();
                                         crate::js::dom::set_page_url("");
                                     }

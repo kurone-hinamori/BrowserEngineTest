@@ -785,6 +785,46 @@ pub fn xhr_client_for(url: &str) -> &'static reqwest::Client {
     }
 }
 
+/// The jar-less client `fetch()` uses for the hops that must not carry
+/// credentials: same user agent and default headers as [`HTTP_CLIENT`], but
+/// **no cookie jar**, and no redirects followed on its own.
+///
+/// `fetch()` walks its redirect hops itself, the way [`crate::js::xhr`]
+/// does, so that every hop passes the same scope checks. A hop the request's
+/// `credentials` mode bars the jar from — an `omit` hop, or a cross-origin
+/// hop of a default-credentials request — must go out with nothing: a
+/// `Set-Cookie` on the way would not be stored, and a cookie already in the
+/// jar would not be sent. The jar-carrying [`xhr_client_for`] is for the
+/// same-origin hops a credentialed request is allowed to carry the jar on.
+static FETCH_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .default_headers(browser_default_headers())
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("Failed to build the jar-less fetch HTTP client")
+});
+
+/// [`FETCH_CLIENT`], for hosts the user has granted a certificate exception to.
+static FETCH_INSECURE_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .default_headers(browser_default_headers())
+        .redirect(reqwest::redirect::Policy::none())
+        .danger_accept_invalid_certs(true)
+        .build()
+        .expect("Failed to build the certificate-exception jar-less fetch client")
+});
+
+/// The jar-less fetch client for this URL: the same choice [`client_for`]
+/// makes between the verifying one and the certificate-exception one.
+pub fn fetch_client_for(url: &str) -> &'static reqwest::Client {
+    match security::host_of(url) {
+        Some(host) if security::has_cert_exception(&host) => &FETCH_INSECURE_CLIENT,
+        _ => &FETCH_CLIENT,
+    }
+}
+
 /// Fetch a subresource that the CORS rules apply to, such as a web font.
 ///
 /// Sends the document's `Origin` and refuses a cross-origin response the server
