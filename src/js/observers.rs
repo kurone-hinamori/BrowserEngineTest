@@ -196,6 +196,23 @@ enum RecordKind {
     },
 }
 
+/// Can this record be delivered to the observation, given its options?
+///
+/// Mirrors `build_mutation_records`: a ChildList record needs `childList`,
+/// an Attribute record needs `attributes` plus an `attributeFilter` match.
+/// Shared by the pump and `takeRecords()` so both agree on what an
+/// observation can receive.
+fn record_wanted_by(observation: &Observation, record: &RawRecord) -> bool {
+    match &record.kind {
+        RecordKind::ChildList { .. } => observation.child_list,
+        RecordKind::Attribute { name, .. } => {
+            observation.attributes
+                && (observation.attribute_filter.is_empty()
+                    || observation.attribute_filter.iter().any(|f| f == name))
+        }
+    }
+}
+
 /// A constructed observer whose callback waits for its first `observe()`.
 ///
 /// `new MutationObserver(callback)` parks the callback and the instance here,
@@ -208,6 +225,10 @@ struct Parked {
     callback: JsObject,
     observer_obj: JsObject,
     kind: ObserverKind,
+    /// Thresholds the IntersectionObserver constructor was given, held until
+    /// the first `observe()`; per-`observe()` options override them. Empty
+    /// for the other kinds and for a constructor without usable options.
+    thresholds: Vec<f64>,
 }
 
 thread_local! {
@@ -306,6 +327,18 @@ pub fn any_registered() -> bool {
     OBSERVATIONS.with(|observations| !observations.borrow().is_empty())
 }
 
+/// Whether there is nothing for the pump to do at all.
+///
+/// No observations and no queued records: [`crate::page::Page::pump_observers`]
+/// returns early on this, so pages without observers skip the activation and
+/// bookkeeping the pump would otherwise do.
+pub fn nothing_to_pump() -> bool {
+    let observations_empty =
+        OBSERVATIONS.with(|observations| observations.borrow().is_empty());
+    let records_empty = RECORDS.with(|records| records.borrow().is_empty());
+    observations_empty && records_empty
+}
+
 // ---------------------------------------------------------------------------
 // The pump
 // ---------------------------------------------------------------------------
@@ -341,11 +374,12 @@ pub fn pump(
 ) -> bool {
     let generation = current_generation();
 
-    // ---- MutationObserver: filter the raw records ----
+    // ---- MutationObserver: pick the records each observation wants ----
     //
-    // Each observation takes the records it matches, in order; the records it
-    // took are removed from the queue, so the next pump sees only what is
-    // left. Records from an earlier generation are dropped here.
+    // The queue is taken once, then every observation picks from it without
+    // consuming: no observation's delivery removes another's records, so two
+    // observers on the same element each get the records they asked for.
+    // Records from an earlier generation are dropped with the queue.
     let mut queued = RECORDS.with(|records| std::mem::take(&mut *records.borrow_mut()));
     // Records from an earlier document generation are never delivered; drop
     // them here so they cannot pile up in the queue.
@@ -358,38 +392,20 @@ pub fn pump(
                 continue;
             }
             if !observation.child_list && !observation.attributes {
-                // Nothing this observation asked for can match a record; skip
-                // it so it cannot consume records another observer wants.
+                // Nothing this observation asked for can match a record.
                 continue;
             }
-            let mut matched = Vec::new();
-            queued.retain(|record| {
-                if !observation.matches(record.target) {
-                    return true;
-                }
-                // Consume only the records this observation's options can
-                // actually receive, mirroring `build_mutation_records`:
-                // ChildList needs `childList`, Attribute needs `attributes`
-                // and an `attributeFilter` match. Anything else stays queued
-                // for another observation.
-                let wanted = match &record.kind {
-                    RecordKind::ChildList { .. } => observation.child_list,
-                    RecordKind::Attribute { name, .. } => {
-                        observation.attributes
-                            && (observation.attribute_filter.is_empty()
-                                || observation.attribute_filter.iter().any(|f| f == name))
-                    }
-                };
-                if !wanted {
-                    return true;
-                }
-                matched.push(RawRecord {
+            let matched: Vec<RawRecord> = queued
+                .iter()
+                .filter(|record| {
+                    observation.matches(record.target) && record_wanted_by(observation, record)
+                })
+                .map(|record| RawRecord {
                     generation: record.generation,
                     target: record.target,
                     kind: record.kind.clone(),
-                });
-                false
-            });
+                })
+                .collect();
             if !matched.is_empty() {
                 // Key the delivery by the observation's own key in the table:
                 // several observations can share one observer, and the pump
@@ -398,12 +414,12 @@ pub fn pump(
             }
         }
     }
-    // The queue is not put back: records nobody claimed (the observers were
-    // removed, or nothing matched them) are dropped here, so ignored
-    // mutations cannot pile up for the life of the document. The delivery
-    // loop below runs script, and a callback that mutates the DOM pushes
-    // fresh records into the now-empty queue; those survive for the next
-    // pump.
+    // The taken queue is not put back: every record has now been offered to
+    // every observation, so unclaimed records (the observers were removed, or
+    // nothing matched them) are dropped here, and ignored mutations cannot
+    // pile up for the life of the document. The delivery loop below runs
+    // script, and a callback that mutates the DOM pushes fresh records into
+    // the now-empty queue; those survive for the next pump.
 
     let mut delivered = false;
 
@@ -818,11 +834,18 @@ fn deliver_callback(
     // `JsObject::call` takes the receiver as a `JsValue`; the clone is a
     // handle copy, not an object copy.
     let this = JsValue::from(this.clone());
-    if let Err(error) = callback.call(&this, args, context) {
-        log::warn!("observer callback threw: {error}");
-        return false;
+    let outcome = callback.call(&this, args, context);
+    // A callback may have settled a promise (a fetch answer, a queueMicrotask
+    // chain); run the jobs its reactions queued now so the script sees them
+    // on this pump rather than the next. Mirrors fetch's delivery.
+    context.run_jobs();
+    match outcome {
+        Err(error) => {
+            log::warn!("observer callback threw: {error}");
+            false
+        }
+        Ok(_) => true,
     }
-    true
 }
 
 // ---------------------------------------------------------------------------
@@ -855,6 +878,12 @@ fn observe_node(
 
     let mut observation =
         Observation::new(kind, observer_id, node_id, current_generation(), callback, observer_obj);
+    // Thresholds the IntersectionObserver constructor was given apply here,
+    // as the default an `observe()` without its own `threshold` option keeps;
+    // `apply_options` below overrides them when the call carries one.
+    if !parked.thresholds.is_empty() {
+        observation.thresholds = parked.thresholds.clone();
+    }
     apply_options(context, kind, options, &mut observation)?;
 
     OBSERVATIONS.with(|observations| {
@@ -1121,6 +1150,25 @@ fn observer_constructor(
         }
     };
 
+    // The second argument is the options object. IntersectionObserver reads
+    // it here: an unsupported `root` throws a TypeError at construction (the
+    // spec throws then, not at the first `observe()`), and the `threshold` is
+    // held until the first `observe()`, so `observe(target)` without options
+    // still gets the constructor's thresholds. Non-object options are
+    // tolerated and ignored, like [`apply_options`].
+    let mut held_thresholds = Vec::new();
+    if kind == ObserverKind::Intersection {
+        if let Some(object) = args.get(1).and_then(JsValue::as_object) {
+            let root = object.get(js_string!("root"), context)?;
+            if !root.is_null_or_undefined() {
+                return Err(JsError::from_opaque(JsValue::from(js_string!(
+                    "IntersectionObserver: only root: null (the viewport) is supported"
+                ))));
+            }
+            held_thresholds = read_thresholds(context, &object)?;
+        }
+    }
+
     let id = next_id();
 
     let instance = ObjectInitializer::new(context)
@@ -1153,7 +1201,7 @@ fn observer_constructor(
 
     // Park the callback (and the instance, for `this`) under the observer id,
     // so `observe()` can build the real observations from them.
-    store_callback(id, kind, callback, instance.clone());
+    store_callback(id, kind, callback, instance.clone(), held_thresholds);
 
     Ok(JsValue::from(instance))
 }
@@ -1169,6 +1217,7 @@ fn store_callback(
     kind: ObserverKind,
     callback: JsObject,
     observer_obj: JsObject,
+    thresholds: Vec<f64>,
 ) {
     PARKED.with(|parked| {
         parked.borrow_mut().insert(
@@ -1177,6 +1226,7 @@ fn store_callback(
                 callback,
                 observer_obj,
                 kind,
+                thresholds,
             },
         );
     });
@@ -1249,8 +1299,10 @@ fn take_records_method(this: &JsValue, _args: &[JsValue], context: &mut Context)
     if kind != ObserverKind::Mutation {
         return Ok(JsArray::new(context).into());
     }
-    // MutationObserver: the queued records for this observer, removed from
-    // the queue.
+    // MutationObserver: the queued records this observer can receive,
+    // removed from the queue. Records another observer still wants (or that
+    // this observer's own options exclude, e.g. an `attributeFilter` miss)
+    // stay queued.
     let generation = current_generation();
     let mut matched = Vec::new();
     RECORDS.with(|records| {
@@ -1261,7 +1313,9 @@ fn take_records_method(this: &JsValue, _args: &[JsValue], context: &mut Context)
             }
             let takes = OBSERVATIONS.with(|observations| {
                 observations.borrow().values().any(|observation| {
-                    observation.observer_id == id && observation.matches(record.target)
+                    observation.observer_id == id
+                        && observation.matches(record.target)
+                        && record_wanted_by(observation, record)
                 })
             });
             if takes {
@@ -1291,7 +1345,10 @@ fn take_records_method(this: &JsValue, _args: &[JsValue], context: &mut Context)
         for observation in &observations {
             let mut mine = Vec::new();
             for (index, record) in matched.iter().enumerate() {
-                if claimed[index] || !observation.matches(record.target) {
+                if claimed[index]
+                    || !observation.matches(record.target)
+                    || !record_wanted_by(observation, record)
+                {
                     continue;
                 }
                 claimed[index] = true;
@@ -1602,16 +1659,16 @@ mod tests {
     }
 
     #[test]
-    fn two_observers_share_each_record_once() {
+    fn two_observers_each_get_the_same_record() {
         let mut page = page_at(
             r#"
             var out = document.getElementById('out');
             var log = document.getElementById('log');
             var first = new MutationObserver(function (records) {
-                log.setAttribute('data-claim', 'first:' + records.length);
+                log.setAttribute('data-first', String(records.length));
             });
             var second = new MutationObserver(function (records) {
-                log.setAttribute('data-claim', 'second:' + records.length);
+                log.setAttribute('data-second', String(records.length));
             });
             first.observe(out, { attributes: true });
             second.observe(out, { attributes: true, attributeFilter: ['data-x'] });
@@ -1619,13 +1676,68 @@ mod tests {
         "#,
         );
         assert!(page.pump_observers(None));
-        // Exactly one observer claims the record; the other sees nothing and
-        // its callback does not run. Which one claims depends on the registry
-        // order, so either answer is fine — but only one.
-        let claim = attribute_of(&page, "log", "data-claim");
-        assert!(
-            claim == Some("first:1".to_string()) || claim == Some("second:1".to_string()),
-            "expected exactly one claim of the record, got {claim:?}"
+        // One mutation, two observers: the first observer takes the record
+        // without consuming it, so the second observer's matching options
+        // still find it and its callback runs with the same record.
+        assert_eq!(
+            attribute_of(&page, "log", "data-first"),
+            Some("1".to_string())
+        );
+        assert_eq!(
+            attribute_of(&page, "log", "data-second"),
+            Some("1".to_string())
+        );
+    }
+
+    #[test]
+    fn take_records_only_removes_records_matching_its_own_options() {
+        let mut page = page_at(
+            r#"
+            var out = document.getElementById('out');
+            var log = document.getElementById('log');
+            var first = new MutationObserver(function () {});
+            var second = new MutationObserver(function () {});
+            first.observe(out, { attributes: true });
+            second.observe(out, { attributes: true, attributeFilter: ['data-y'] });
+            out.setAttribute('data-x', '1');
+            log.setAttribute('data-second-taken', String(second.takeRecords().length));
+            log.setAttribute('data-first-taken', String(first.takeRecords().length));
+        "#,
+        );
+        // The filtered observer's options do not match the `data-x` record,
+        // so its takeRecords reports nothing and leaves the record queued;
+        // the unfiltered observer then claims it.
+        assert_eq!(
+            attribute_of(&page, "log", "data-second-taken"),
+            Some("0".to_string())
+        );
+        assert_eq!(
+            attribute_of(&page, "log", "data-first-taken"),
+            Some("1".to_string())
+        );
+    }
+
+    #[test]
+    fn intersection_observer_rejects_an_unsupported_root() {
+        let page = page_at(
+            r#"
+            var log = document.getElementById('log');
+            try {
+                new IntersectionObserver(function () {}, { root: document.body });
+                log.setAttribute('data-err', 'none');
+            } catch (e) {
+                log.setAttribute('data-err', String(e));
+            }
+        "#,
+        );
+        // The spec throws at construction for an unsupported root; the
+        // constructor validates before the observer is parked.
+        assert_eq!(
+            attribute_of(&page, "log", "data-err"),
+            Some(
+                "IntersectionObserver: only root: null (the viewport) is supported"
+                    .to_string()
+            )
         );
     }
 

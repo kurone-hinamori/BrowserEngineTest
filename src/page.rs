@@ -748,6 +748,11 @@ impl Page {
     /// `None` means the viewport at the origin. Returns whether any callback
     /// ran, so the caller can relayout when the DOM may have changed.
     pub fn pump_observers(&mut self, scroll: Option<(f32, f32)>) -> bool {
+        // No observations and no queued records: nothing can be delivered, so
+        // skip the activation the pump would otherwise force.
+        if crate::js::observers::nothing_to_pump() {
+            return false;
+        }
         self.make_active();
         let delivered = crate::js::observers::pump(
             &mut self.js_context,

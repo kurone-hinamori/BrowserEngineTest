@@ -389,6 +389,9 @@ impl DomArena {
 
     /// Set the text content of a node by replacing its children with a single text node.
     pub fn set_text_content(&self, node_id: u32, new_text: &str) {
+        // Check for observers first: with none registered, the removed-child
+        // list the recording needs is never built.
+        let recording = crate::js::observers::any_registered();
         let text_node = DomNode {
             node_type: DomNodeType::Text(new_text.to_string()),
             attrs: FxHashMap::default(),
@@ -400,30 +403,37 @@ impl DomArena {
         let mut nodes = self.nodes.borrow_mut();
         let mut removed: Vec<u32> = Vec::new();
         if let Some(node) = nodes.get_mut(node_id as usize) {
-            removed = node.children.iter().map(|c| c.0).collect();
+            if recording {
+                removed = node.children.iter().map(|c| c.0).collect();
+            }
             node.children.clear();
             node.children.push(new_text_id);
         }
         drop(nodes);
-        if crate::js::observers::any_registered() {
+        if recording {
             crate::js::observers::note_children_changed(node_id, vec![new_text_id.0], removed);
         }
     }
 
     /// Set an attribute on a node.
     pub fn set_attribute(&self, node_id: u32, name: &str, val: &str) {
-        let old_value = {
+        // Check for observers first: with none registered, the old value the
+        // recording needs is never looked up.
+        let recording = crate::js::observers::any_registered();
+        let old_value = if recording {
             let nodes = self.nodes.borrow();
             nodes
                 .get(node_id as usize)
                 .and_then(|n| n.get_attr(name).map(|s| s.to_string()))
+        } else {
+            None
         };
         let mut nodes = self.nodes.borrow_mut();
         if let Some(node) = nodes.get_mut(node_id as usize) {
             node.set_attribute(name, val);
         }
         drop(nodes);
-        if crate::js::observers::any_registered() {
+        if recording {
             crate::js::observers::note_attribute_changed(node_id, name, old_value);
         }
     }

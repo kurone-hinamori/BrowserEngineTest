@@ -3507,11 +3507,12 @@ impl ArutoApp {
     pub fn close_tab(&mut self, tab_id: crate::browser::tab::TabId) {
         self.group_manager.remove_tab_from_any_group(tab_id);
         let was_active = self.tab_manager.active_tab_id() == Some(tab_id);
-        self.tab_manager.close_tab(tab_id);
         // Closing the showing tab hands the window thread to another
         // document (its neighbour, or a fresh blank one): the closed page's
         // timers and requests must not be delivered to it. A background tab
-        // closing changes nothing for the page on screen.
+        // closing changes nothing for the page on screen. The reset runs
+        // before the page is dropped, so nothing of the closed document can
+        // still be queued or delivered while its page is being torn down.
         if was_active {
             crate::js::timers::reset();
             crate::js::xhr::reset();
@@ -3520,6 +3521,7 @@ impl ArutoApp {
             crate::js::websocket::reset();
             crate::js::dom::set_page_url("");
         }
+        self.tab_manager.close_tab(tab_id);
         if self.tab_manager.active_tab_id().is_none() {
             let new_id = self.tab_manager.create_tab();
             self.tab_manager.activate_tab(new_id);
@@ -4276,6 +4278,8 @@ impl ArutoApp {
             changed = true;
         }
         changed
+    }
+
     /// Deliver observer callbacks whose records or measured states are
     /// waiting — the frame-clock peer of [`Self::pump_timers`] and
     /// [`Self::pump_xhrs`].
@@ -5608,6 +5612,9 @@ impl ApplicationHandler for ArutoApp {
                 }
 
                 if self.pump_fetches() {
+                    self.recompose();
+                }
+
                 if self.pump_observers() {
                     self.recompose();
                 }
