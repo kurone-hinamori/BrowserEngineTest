@@ -210,6 +210,10 @@ pub fn deliver(context: &mut Context, event: &TimerEvent) {
     {
         log::warn!("a timer callback threw: {error}");
     }
+    // An `async` callback suspends at its first `await`, leaving the
+    // continuation as a job; it must run while this delivery is still on the
+    // frame clock, not linger until some other script happens to drain.
+    context.run_jobs();
 }
 
 /// Install the four timer globals.

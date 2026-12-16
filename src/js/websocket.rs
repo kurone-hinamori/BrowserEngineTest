@@ -286,6 +286,11 @@ pub fn deliver(context: &mut Context, id: SocketId, event: &SocketEvent) {
     {
         log::warn!("a WebSocket handler threw: {error}");
     }
+
+    // An `async` handler suspends at its first `await`, leaving the
+    // continuation as a job; it must run while this delivery is still on the
+    // frame clock, not linger until some other script happens to drain.
+    context.run_jobs();
 }
 
 /// The event object a socket handler is called with.

@@ -573,6 +573,11 @@ pub fn deliver(context: &mut Context, result: &XhrResult) {
     let (kind, name) = if result.ok { ("load", "onload") } else { ("error", "onerror") };
     let done = event_with(context, kind);
     fire(context, &handle, name, &done);
+
+    // An `async` handler suspends at its first `await`, leaving the
+    // continuation as a job; it must run while this delivery is still on the
+    // frame clock, not linger until some other script happens to drain.
+    context.run_jobs();
 }
 
 fn fire(context: &mut Context, handle: &JsObject, property: &str, event: &JsValue) {
