@@ -17,8 +17,12 @@ use boa_engine::{
 };
 
 /// Register `queueMicrotask` on the global object and on `window`.
+///
+/// Both names must resolve to the *same* function object: the standard's
+/// `queueMicrotask === window.queueMicrotask` has to hold. So the global
+/// registration happens first and its value is read back, instead of
+/// building a second function for `window`.
 pub fn install(context: &mut Context) -> JsResult<()> {
-    let realm = context.realm().clone();
     let function =
         queue_microtask as fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>;
     context.register_global_callable(
@@ -26,9 +30,11 @@ pub fn install(context: &mut Context) -> JsResult<()> {
         1,
         NativeFunction::from_fn_ptr(function),
     )?;
-    let value = JsValue::from(
-        NativeFunction::from_fn_ptr(function).to_js_function(&realm),
-    );
+    // Read the function back from the global object: `register_global_callable`
+    // defines it there, and that very object is what `window` must point at.
+    let value = context
+        .global_object()
+        .get(js_string!("queueMicrotask"), context)?;
     crate::js::dom::set_window_property(context, "queueMicrotask", value);
     Ok(())
 }
@@ -63,7 +69,10 @@ fn queue_microtask(
         match callback.call(&JsValue::undefined(), &[], context) {
             Ok(_) => Ok(JsValue::undefined()),
             Err(error) => {
-                log::warn!("a microtask threw and its continuation was dropped: {error}");
+                // The callback itself threw; nothing of the page's jobs is
+                // dropped — the error is swallowed here so the rest of the
+                // queue still runs.
+                log::warn!("a microtask threw: {error}");
                 Ok(JsValue::undefined())
             }
         }
@@ -103,6 +112,20 @@ mod tests {
         assert_eq!(
             attribute(&page, "data-t"),
             Some("function function".to_string())
+        );
+    }
+
+    /// Both names must be the *same* function object, not two equal ones:
+    /// `queueMicrotask === window.queueMicrotask` holds in a browser.
+    #[test]
+    fn queue_microtask_is_the_same_function_on_the_global_and_on_window() {
+        let page = page_with(
+            "document.getElementById('out').setAttribute('data-same', \
+             String(queueMicrotask === window.queueMicrotask));",
+        );
+        assert_eq!(
+            attribute(&page, "data-same"),
+            Some("true".to_string())
         );
     }
 

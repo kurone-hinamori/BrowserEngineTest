@@ -110,8 +110,13 @@ pub fn dispatch_event_with_detail(
     // A listener that is `async` (or calls an API answering with a promise)
     // suspends at its first `await`, leaving the continuation as a job. The
     // job must run before the dispatch returns, or the page never sees the
-    // rest of its own handler — and `__lastDefaultPrevented` must be read
-    // only after that continuation has had its say.
+    // rest of its own handler.
+    //
+    // One limit to know about: `__lastDefaultPrevented` is written inside
+    // `__dispatchEvent` itself, at the end of the synchronous handler loop.
+    // A `preventDefault()` reached from an `async` listener's continuation
+    // after an `await` only mutates that closure's local flag — the global
+    // flag has already been left alone — so it is NOT reflected here.
     context.run_jobs();
 
     let default_prevented = context
