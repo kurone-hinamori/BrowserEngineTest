@@ -882,7 +882,31 @@ async fn fetch_with_scopes(request: PendingFetch) -> FetchResult {
                     }
                     let resolved = crate::network::resolve_url(&url, &location);
                     match check_url(&request.page_url, csp, &location, &resolved) {
-                        Ok(next) => url = next,
+                        Ok(next) => {
+                            // `same-origin` mode does not send a hop to
+                            // another origin: the answer would be refused at
+                            // the gate below anyway, and with
+                            // `credentials: 'include'` the request would have
+                            // gone out carrying the jar's cookies to an
+                            // origin the mode excludes. The same refusal the
+                            // first URL gets before it is queued, at every
+                            // hop. A page with no document URL has no origin
+                            // to compare against — the gate on the answer
+                            // still refuses it.
+                            if mode == FetchMode::SameOrigin
+                                && !request.page_url.is_empty()
+                                && !same_origin(&request.page_url, &next)
+                            {
+                                return network_error(
+                                    id,
+                                    generation,
+                                    &format!(
+                                        "a same-origin mode request to another origin is refused: {next}"
+                                    ),
+                                );
+                            }
+                            url = next;
+                        }
                         Err(message) => return network_error(id, generation, &message),
                     }
                 }
@@ -1114,6 +1138,32 @@ mod tests {
         assert_eq!(
             attribute(&page, "data-m"),
             Some("not a valid mode value".to_string())
+        );
+        assert!(take_pending().is_empty());
+    }
+
+    #[test]
+    fn a_same_origin_mode_request_to_another_origin_is_refused_before_it_is_queued() {
+        let page = page_at(
+            "https://example.test/",
+            "fetch('https://other.test/x', {mode: 'same-origin'}).then(
+                 function () { document.getElementById('out').setAttribute('data-r', 'resolved'); },
+                 function (e) {
+                     document.getElementById('out').setAttribute('data-r', 'rejected');
+                     document.getElementById('out').setAttribute('data-m', e && e.message);
+                 }
+             );",
+        );
+        // The same shape as the invalid method: the promise comes back
+        // already rejected — the request never reaches the queue, so nothing
+        // goes out to the network, not even to be refused at the answer.
+        assert_eq!(attribute(&page, "data-r"), Some("rejected".to_string()));
+        assert_eq!(
+            attribute(&page, "data-m"),
+            Some(
+                "a same-origin mode request to another origin is refused: https://other.test/x"
+                    .to_string()
+            )
         );
         assert!(take_pending().is_empty());
     }
@@ -1585,6 +1635,115 @@ access-control-allow-origin: *\r\ncontent-length: 10\r\n\r\nthe answer";
 
         walked_server.await.expect("redirect server");
         walked_target_server.await.expect("target server");
+    }
+
+    #[tokio::test]
+    async fn a_same_origin_mode_redirect_to_another_origin_is_refused_before_the_hop_is_sent() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let start = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let other = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let start_addr = start.local_addr().expect("local address");
+        let other_addr = other.local_addr().expect("local address");
+
+        // The page and the first server share an origin; the redirect
+        // points at another one (a different port is a different origin).
+        // `same-origin` mode must refuse the hop BEFORE the request goes
+        // out: sending it first would ask the other origin for an answer
+        // that can never be read — and with `credentials: 'include'` the
+        // jar's cookies would have ridden along on the way out.
+        let start_server = tokio::spawn(async move {
+            let (mut socket, _) = start.accept().await.expect("accept");
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                let n = socket.read(&mut chunk).await.expect("read");
+                if n == 0 {
+                    break;
+                }
+                request.extend_from_slice(&chunk[..n]);
+                if request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let response = format!(
+                "HTTP/1.1 302 Found\r\nlocation: http://{other_addr}/elsewhere\r\ncontent-length: 0\r\n\r\n"
+            );
+            socket.write_all(response.as_bytes()).await.expect("write");
+            socket.flush().await.expect("flush");
+        });
+        // If the hop were ever sent, the other server would hear from it
+        // and notify; the notification says whether it ever did. The
+        // answer it would give is a readable `*` share, so a regression
+        // shows up as a resolved promise rather than a second refusal.
+        let (other_heard_tx, mut other_heard_rx) = tokio::sync::oneshot::channel::<()>();
+        // Not awaited: if the hop were ever sent this task would answer,
+        // and the `other_heard_rx` check below is what catches it. It is
+        // left running so a regression is observable rather than
+        // deadlocked.
+        let _other_server = tokio::spawn(async move {
+            let (mut socket, _) = other.accept().await.expect("accept");
+            let _ = other_heard_tx.send(());
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                let n = socket.read(&mut chunk).await.expect("read");
+                if n == 0 {
+                    break;
+                }
+                request.extend_from_slice(&chunk[..n]);
+                if request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let response = "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\n\
+access-control-allow-origin: *\r\ncontent-length: 10\r\n\r\nthe answer";
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.flush().await;
+        });
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        perform(
+            PendingFetch {
+                id: 1,
+                generation: current_generation(),
+                page_url: format!("http://{start_addr}/"),
+                csp: None,
+                method: "GET".to_string(),
+                url: format!("http://{start_addr}/start"),
+                headers: vec![],
+                body: None,
+                credentials: Credentials::default(),
+                mode: FetchMode::SameOrigin,
+            },
+            tx,
+        )
+        .await;
+        let result = rx.try_recv().expect("a result");
+        assert!(
+            !result.ok,
+            "a same-origin mode redirect to another origin must be refused"
+        );
+        assert_eq!(result.status, 0);
+        // The refusal names the hop: it happened before the hop was sent,
+        // not at the gate on the final answer.
+        assert!(
+            result
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("is refused")),
+            "the refusal must be the hop's, not the answer gate's: {:?}",
+            result.error
+        );
+        assert!(
+            other_heard_rx.try_recv().is_err(),
+            "the other-origin server must never be reached"
+        );
+        start_server.await.expect("redirect server");
     }
 
     #[tokio::test]
