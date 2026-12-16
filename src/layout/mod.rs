@@ -29,6 +29,14 @@ impl Rect {
         }
     }
 
+    /// This rect moved into viewport coordinates: layout rects are in
+    /// document coordinates, and subtracting the scroll offset puts the
+    /// top-left of the viewport at (0, 0), the way `getBoundingClientRect()`
+    /// reports.
+    pub fn to_viewport(&self, scroll_x: f32, scroll_y: f32) -> Self {
+        Self::new(self.x - scroll_x, self.y - scroll_y, self.width, self.height)
+    }
+
     pub fn contains(&self, x: f32, y: f32) -> bool {
         x >= self.x && x < self.x + self.width && y >= self.y && y < self.y + self.height
     }
@@ -479,6 +487,12 @@ impl LayoutNode {
             self.rect.width - self.horizontal_margin_and_padding_and_border(),
             self.rect.height - self.vertical_margin_and_padding_and_border(),
         )
+    }
+
+    /// The border box: the layout rect itself. Kept as a named method so the
+    /// observer entries can report `borderBoxSize` next to `contentRect`.
+    pub fn border_box(&self) -> Rect {
+        self.rect
     }
 
     fn horizontal_margin_and_padding_and_border(&self) -> f32 {
