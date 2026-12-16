@@ -7,8 +7,11 @@
 //! This is the same division [`super::websocket`] makes, for the same reason.
 //!
 //! The request goes through [`crate::network::xhr_client_for`], so it carries
-//! the browser's standard headers and shares the process-wide cookie jar, and
-//! it honours certificate exceptions like every other fetch. Redirects are
+//! the browser's standard headers and honours certificate exceptions like
+//! every other fetch. It always carries credentials, but the shared jar is
+//! handled by hand rather than by the client: a credentialed hop's `Cookie`
+//! header is taken from the jar, and an answer's `Set-Cookie` is stored
+//! only once that hop's share check passed. Redirects are
 //! walked one hop at a time here rather than by the HTTP client, so that every
 //! hop passes the same scope checks the document's own request did. Nothing
 //! here is a way around a site: the URL scoping rules are the same ones the
@@ -626,9 +629,6 @@ fn xhr_id(this: &JsValue, ctx: &mut Context) -> Option<XhrId> {
 /// page through the channel the window thread drains on its frame clock.
 pub async fn perform(request: PendingRequest, tx: std::sync::mpsc::Sender<XhrResult>) {
     let result = fetch_with_scopes(request).await;
-    // A response may have carried `Set-Cookie`; the jar is process-wide and
-    // persists on the same trigger as a page load.
-    crate::network::save_cookies();
     let _ = tx.send(result);
 }
 
@@ -650,8 +650,24 @@ async fn fetch_with_scopes(request: PendingRequest) -> XhrResult {
     let mut url = request.url.clone();
     let mut hops = 0usize;
     let response = loop {
+        // Every hop rides the jar-less client: a client that carries the
+        // jar saves every `Set-Cookie` during the request itself,
+        // including from an answer this request must refuse. XHR always
+        // carries credentials, so the jar is handled by hand instead —
+        // the hop's `Cookie` header is taken from it here, and an
+        // answer's `Set-Cookie` is saved below only once that hop's
+        // share check passed.
         let client = crate::network::xhr_client_for(&url);
         let mut builder = client.request(method.clone(), &url).timeout(REQUEST_TIMEOUT);
+        if let Some(parsed) = reqwest::Url::parse(&url).ok() {
+            // What the jar holds for this URL, or nothing: domain, path,
+            // `Secure` and expiry are the jar's own rules to apply.
+            let cookies =
+                reqwest::cookie::CookieStore::cookies(&**crate::network::cookie_jar(), &parsed);
+            if let Some(cookies) = cookies {
+                builder = builder.header(reqwest::header::COOKIE, cookies);
+            }
+        }
         for (name, value) in &request.headers {
             if let (Ok(name), Ok(value)) = (
                 reqwest::header::HeaderName::from_bytes(name.as_bytes()),
@@ -665,24 +681,44 @@ async fn fetch_with_scopes(request: PendingRequest) -> XhrResult {
         }
 
         match builder.send().await {
-            Ok(response) => match redirect_target(&response) {
-                Some(location) => {
-                    hops += 1;
-                    if hops > MAX_REDIRECTS {
-                        return network_error(
-                            id,
-                            generation,
-                            &format!("{url} redirected more than {MAX_REDIRECTS} times"),
-                        );
-                    }
-                    let resolved = crate::network::resolve_url(&url, &location);
-                    match check_url(&request.page_url, csp, &location, &resolved) {
-                        Ok(next) => url = next,
-                        Err(message) => return network_error(id, generation, &message),
-                    }
+            Ok(response) => {
+                // The share check runs on every answer, the redirect hops
+                // included: a hop's answer is as unshared as a final one.
+                // XHR always carries credentials, so the answer must name
+                // this origin exactly — `*` is refused, as in a browser.
+                let allow_origin = response
+                    .headers()
+                    .get("access-control-allow-origin")
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_string);
+                if cors_allows(&request.page_url, &url, allow_origin.as_deref()) {
+                    save_hop_cookies(&response, &url);
+                } else {
+                    return network_error(
+                        id,
+                        generation,
+                        &format!("the answer from {url} was not shared with this origin"),
+                    );
                 }
-                None => break response,
-            },
+                match redirect_target(&response) {
+                    Some(location) => {
+                        hops += 1;
+                        if hops > MAX_REDIRECTS {
+                            return network_error(
+                                id,
+                                generation,
+                                &format!("{url} redirected more than {MAX_REDIRECTS} times"),
+                            );
+                        }
+                        let resolved = crate::network::resolve_url(&url, &location);
+                        match check_url(&request.page_url, csp, &location, &resolved) {
+                            Ok(next) => url = next,
+                            Err(message) => return network_error(id, generation, &message),
+                        }
+                    }
+                    None => break response,
+                }
+            }
             Err(error) => {
                 return network_error(id, generation, &format!("{url} failed: {error}"));
             }
@@ -692,21 +728,8 @@ async fn fetch_with_scopes(request: PendingRequest) -> XhrResult {
     let status = response.status().as_u16();
     let headers = response.headers();
 
-    // A cross-origin answer the server did not agree to share is not
-    // readable: the page sees the network error it would see in a browser.
-    // The request carried the cookie jar, so the answer must name this
-    // origin exactly — `*` is refused, as in a browser.
-    let allow_origin = headers
-        .get("access-control-allow-origin")
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_string);
-    if !cors_allows(&request.page_url, &url, allow_origin.as_deref()) {
-        return network_error(
-            id,
-            generation,
-            &format!("the answer from {url} was not shared with this origin"),
-        );
-    }
+    // The share check ran on this answer inside the hop loop, like every
+    // other hop's. What is left is the shape the page reads.
 
     // `getAllResponseHeaders` hides the forbidden names, `Set-Cookie`
     // among them: a page reads its own cookies through the jar.
@@ -762,6 +785,32 @@ fn redirect_target(response: &reqwest::Response) -> Option<String> {
         .get(reqwest::header::LOCATION)
         .and_then(|value| value.to_str().ok())
         .map(str::to_string)
+}
+
+/// Save a hop's `Set-Cookie` answers into the shared jar.
+///
+/// Only called once that hop's share check passed: an answer a request
+/// must not read must not change the jar either — that is how a
+/// CORS-refused response used to reach it. The jar-less clients every hop
+/// rides save nothing themselves, so this is the one place the jar is
+/// touched, and per hop, so a later hop's request sees what an earlier
+/// hop's answer set.
+fn save_hop_cookies(response: &reqwest::Response, url: &str) {
+    let headers: Vec<reqwest::header::HeaderValue> = response
+        .headers()
+        .get_all(reqwest::header::SET_COOKIE)
+        .iter()
+        .cloned()
+        .collect();
+    if headers.is_empty() {
+        return;
+    }
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return;
+    };
+    let jar = crate::network::cookie_jar();
+    reqwest::cookie::CookieStore::set_cookies(&**jar, &mut headers.iter(), &parsed);
+    crate::network::save_cookies();
 }
 
 /// What the page sees when a request never produced a usable answer: a
@@ -1451,7 +1500,8 @@ mod tests {
 
         // The named server also sets a cookie: `getAllResponseHeaders`
         // must not expose it. The wildcard server does too — the point is
-        // that the request carried the cookie jar, so `*` is not a share.
+        // that a credentialed request demands an exact share, so `*` is
+        // refused: XHR always carries credentials.
         let named_server = tokio::spawn(serve_once(
             named,
             "access-control-allow-origin: http://example.test\r\nset-cookie: session=abc; path=/\r\n",
@@ -1602,5 +1652,69 @@ mod tests {
         assert_eq!(result.status, 0);
 
         redirect_server.await.expect("redirect server");
+    }
+
+    #[tokio::test]
+    async fn a_refused_cross_origin_answer_leaves_no_cookie_in_the_jar() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("local address");
+        let server = tokio::spawn(serve_once(
+            listener,
+            "set-cookie: d_refused=no; Path=/\r\n",
+        ));
+
+        // XHR always carries credentials, so the jar's cookie for the
+        // destination rides out by hand. The answer names no share, so the
+        // CORS gate refuses it — and the answer's `Set-Cookie` must not
+        // reach the jar either: a hop rides the jar-less client, and the
+        // jar is touched only once a hop's share check passed. The seeded
+        // cookie must survive untouched, which is what tells "the jar was
+        // left alone" apart from "the jar was emptied".
+        let target = reqwest::Url::parse(&format!("http://{addr}/")).expect("a valid URL");
+        crate::network::cookie_jar().add_cookie_str("c_seeded_kept=yes; Path=/", &target);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        perform(
+            PendingRequest {
+                id: 1,
+                generation: current_generation(),
+                method: "GET".to_string(),
+                url: format!("http://{addr}/"),
+                headers: vec![],
+                body: None,
+                page_url: "http://example.test/".to_string(),
+                csp: None,
+            },
+            tx,
+        )
+        .await;
+        let result = rx.try_recv().expect("a result");
+        assert!(
+            !result.ok,
+            "a cross-origin answer with no share is a network error"
+        );
+        assert_eq!(result.status, 0);
+        assert_eq!(result.text, "", "a refused answer exposes no body");
+
+        let request = server.await.expect("server");
+        assert!(
+            request.to_ascii_lowercase().contains("get /"),
+            "the refused request must still have gone out"
+        );
+        assert!(
+            request.to_ascii_lowercase().contains("cookie:"),
+            "an XHR request always carries the jar, seeded or not"
+        );
+        let jar_cookies = crate::network::cookie_jar().document_cookie(&target);
+        assert!(
+            !jar_cookies.contains("d_refused"),
+            "a refused answer's Set-Cookie must not reach the jar"
+        );
+        assert!(
+            jar_cookies.contains("c_seeded_kept"),
+            "the jar's own cookie must survive a refused answer untouched"
+        );
     }
 }

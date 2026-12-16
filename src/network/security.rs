@@ -198,11 +198,12 @@ pub fn upgrade_to_https(url: &str) -> String {
 /// all — means the server did not agree to share it.
 ///
 /// `*` is refused because every request that reaches this check carries
-/// credentials: all the HTTP clients here hold the shared cookie jar, so a
-/// cross-origin answer read through them may include cookies of the server's.
-/// A browser rejects `*` for exactly that reason (the response would be shared
-/// with every origin, credentials or not), and so do we. Requests that carry
-/// no credentials go through [`cors_allows_anonymous`], which accepts `*`.
+/// credentials: a credentialed request puts the shared cookie jar's
+/// `Cookie` header on by hand, and the jar may hold cookies of the server's
+/// own origin from an earlier visit, so the answer it reads may be shaped by
+/// them. A browser rejects `*` for credentialed requests for exactly that
+/// reason, and so do we. Requests that carry no credentials go through
+/// [`cors_allows_anonymous`], which accepts `*`.
 pub fn cors_allows(page_url: &str, resource_url: &str, allow_origin: Option<&str>) -> bool {
     if same_origin(page_url, resource_url) {
         return true;

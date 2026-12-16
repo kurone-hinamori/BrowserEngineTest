@@ -7,16 +7,17 @@
 //! answer comes back on the frame clock, resolving or rejecting the
 //! promise then — never in the middle of a script that is already running.
 //!
-//! The request goes through the client its `credentials` mode asks for,
-//! hop by hop: [`crate::network::xhr_client_for`] — the browser's standard
-//! headers and the process-wide cookie jar — for the same-origin hops a
-//! credentialed request carries the jar on, and the jar-less
-//! [`crate::network::fetch_client_for`] for `omit` hops and for the
-//! cross-origin hops of a default-credentials request, which carry nothing.
-//! Redirects are walked one hop at a time here rather than by the HTTP
-//! client, so that every hop passes the same scope checks the document's own
-//! request did. Nothing here is a way around a site: the URL scoping rules
-//! are the same ones the rest of the network layer applies.
+//! Every hop rides the jar-less [`crate::network::fetch_client_for`], and
+//! the cookie jar is handled by hand instead: a credentialed hop's `Cookie`
+//! header is taken from the jar, and a `Set-Cookie` on an answer is saved
+//! into the jar only after that hop's share check passed. A client that
+//! carries the jar would save every answer's cookies during the request
+//! itself — including from an answer this request must refuse — which is how
+//! a CORS-refused response used to reach the jar. Redirects are walked one
+//! hop at a time here rather than by the HTTP client, so that every hop
+//! passes the same scope checks the document's own request did. Nothing here
+//! is a way around a site: the URL scoping rules are the same ones the rest
+//! of the network layer applies.
 
 use std::cell::RefCell;
 use std::time::Duration;
@@ -62,9 +63,10 @@ pub enum FetchMode {
     /// The CORS gate decides, as it does for XHR (the default).
     #[default]
     Cors,
-    /// The share check is skipped: the request goes out whatever the
-    /// answer's origin says. A browser would make such an answer opaque;
-    /// this engine resolves with the answer as it came.
+    /// The share check is skipped, but the answer comes back **opaque**, as
+    /// a browser's does: status 0, no headers, no body, no URL. The request
+    /// goes out whatever the answer's origin says; the page learns nothing
+    /// from it.
     NoCors,
 }
 
@@ -802,15 +804,10 @@ fn headers_get(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<
 ///
 /// Runs on the runtime, never on the window thread: the answer reaches the
 /// page through the channel the window thread drains on its frame clock.
+/// The cookie jar is touched inside [`fetch_with_scopes`], hop by hop, and
+/// only where a hop's share check passed.
 pub async fn perform(request: PendingFetch, tx: std::sync::mpsc::Sender<FetchResult>) {
-    let credentials = request.credentials;
     let result = fetch_with_scopes(request).await;
-    // A response may have carried `Set-Cookie`; the jar is process-wide and
-    // persists on the same trigger as a page load. `omit` asked for no part
-    // in the jar, so an answer that changed one is not saved.
-    if credentials != Credentials::Omit {
-        crate::network::save_cookies();
-    }
     let _ = tx.send(result);
 }
 
@@ -846,17 +843,28 @@ async fn fetch_with_scopes(request: PendingFetch) -> FetchResult {
     };
     let mut hops = 0usize;
     let response = loop {
-        // The jar rides only on the hops [`hop_anonymous`] says the
-        // request's `credentials` mode allows it on. The jar-less client
-        // follows no redirect on its own, so every hop is examined here;
-        // the jar-carrying client is for the hops a credentialed request
-        // is allowed to carry the jar on.
-        let client = if hop_anonymous(credentials, &request.page_url, &url) {
-            crate::network::fetch_client_for(&url)
-        } else {
-            crate::network::xhr_client_for(&url)
-        };
+        // Every hop rides the jar-less client: a client that carries the
+        // jar saves every `Set-Cookie` during the request itself,
+        // including from an answer this request must refuse. The jar is
+        // handled by hand instead — a credentialed hop's `Cookie` header
+        // is taken from it here, and an answer's `Set-Cookie` is saved
+        // below only once that hop's share check passed.
+        let hop_anonymous = hop_anonymous(credentials, &request.page_url, &url);
+        let client = crate::network::fetch_client_for(&url);
         let mut builder = client.request(method.clone(), &url).timeout(REQUEST_TIMEOUT);
+        if !hop_anonymous {
+            // What the jar holds for this URL, or nothing: domain, path,
+            // `Secure` and expiry are the jar's own rules to apply.
+            if let Some(parsed) = reqwest::Url::parse(&url).ok() {
+                let cookies = reqwest::cookie::CookieStore::cookies(
+                    &**crate::network::cookie_jar(),
+                    &parsed,
+                );
+                if let Some(cookies) = cookies {
+                    builder = builder.header(reqwest::header::COOKIE, cookies);
+                }
+            }
+        }
         for (name, value) in &request.headers {
             if let (Ok(name), Ok(value)) = (
                 reqwest::header::HeaderName::from_bytes(name.as_bytes()),
@@ -870,48 +878,74 @@ async fn fetch_with_scopes(request: PendingFetch) -> FetchResult {
         }
 
         match builder.send().await {
-            Ok(response) => match redirect_target(&response) {
-                Some(location) => {
-                    hops += 1;
-                    if hops > MAX_REDIRECTS {
-                        return network_error(
-                            id,
-                            generation,
-                            &format!("{url} redirected more than {MAX_REDIRECTS} times"),
-                        );
-                    }
-                    let resolved = crate::network::resolve_url(&url, &location);
-                    match check_url(&request.page_url, csp, &location, &resolved) {
-                        Ok(next) => {
-                            // `same-origin` mode does not send a hop to
-                            // another origin: the answer would be refused at
-                            // the gate below anyway, and with
-                            // `credentials: 'include'` the request would have
-                            // gone out carrying the jar's cookies to an
-                            // origin the mode excludes. The same refusal the
-                            // first URL gets before it is queued, at every
-                            // hop. A page with no document URL has no origin
-                            // to compare against — the gate on the answer
-                            // still refuses it.
-                            if mode == FetchMode::SameOrigin
-                                && !request.page_url.is_empty()
-                                && !same_origin(&request.page_url, &next)
-                            {
-                                return network_error(
-                                    id,
-                                    generation,
-                                    &format!(
-                                        "a same-origin mode request to another origin is refused: {next}"
-                                    ),
-                                );
-                            }
-                            url = next;
-                        }
-                        Err(message) => return network_error(id, generation, &message),
-                    }
+            Ok(response) => {
+                // The share check runs on every answer, the redirect hops
+                // included: a hop's answer is as unshared as a final one.
+                // `no-cors` skips the check — the request goes out
+                // whatever the answer's origin says — but its answer is
+                // opaque, so the page reads none of it either way.
+                let allow_origin = response
+                    .headers()
+                    .get("access-control-allow-origin")
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_string);
+                if hop_allowed(
+                    mode,
+                    hop_anonymous,
+                    &request.page_url,
+                    &url,
+                    allow_origin.as_deref(),
+                ) {
+                    save_hop_cookies(&response, &url, credentials);
+                } else {
+                    return network_error(
+                        id,
+                        generation,
+                        &format!("the answer from {url} was not shared with this origin"),
+                    );
                 }
-                None => break response,
-            },
+                match redirect_target(&response) {
+                    Some(location) => {
+                        hops += 1;
+                        if hops > MAX_REDIRECTS {
+                            return network_error(
+                                id,
+                                generation,
+                                &format!("{url} redirected more than {MAX_REDIRECTS} times"),
+                            );
+                        }
+                        let resolved = crate::network::resolve_url(&url, &location);
+                        match check_url(&request.page_url, csp, &location, &resolved) {
+                            Ok(next) => {
+                                // `same-origin` mode does not send a hop to
+                                // another origin: the mode exists to keep the
+                                // request inside the page's own origin, and
+                                // the hop's answer could not be read under it
+                                // anyway — the share check refuses it. The
+                                // same refusal the first URL gets before it is
+                                // queued, at every hop. A page with no document
+                                // URL has no origin to compare against — the
+                                // share check on the answer still refuses it.
+                                if mode == FetchMode::SameOrigin
+                                    && !request.page_url.is_empty()
+                                    && !same_origin(&request.page_url, &next)
+                                {
+                                    return network_error(
+                                        id,
+                                        generation,
+                                        &format!(
+                                            "a same-origin mode request to another origin is refused: {next}"
+                                        ),
+                                    );
+                                }
+                                url = next;
+                            }
+                            Err(message) => return network_error(id, generation, &message),
+                        }
+                    }
+                    None => break response,
+                }
+            }
             Err(error) => {
                 return network_error(id, generation, &format!("{url} failed: {error}"));
             }
@@ -921,38 +955,11 @@ async fn fetch_with_scopes(request: PendingFetch) -> FetchResult {
     let status = response.status().as_u16();
     let headers = response.headers();
 
-    // Whether the answer is readable, and by which rule, follows the
-    // request's `mode` and `credentials`:
-    // - `no-cors` skips the check; the request goes out whatever the
-    //   answer's origin says.
-    // - `same-origin` reads only a same-origin answer.
-    // - `cors` (the default) goes through the CORS gate. A hop that
-    //   carried the cookie jar — `include` anywhere, `same-origin` on a
-    //   same-origin hop — must be named exactly — `*` is refused, as in a
-    //   browser. A hop that went out without credentials — `omit`
-    //   anywhere, and every cross-origin hop of a `same-origin` request —
-    //   can be satisfied by `*`, because it carried nothing to protect.
-    let allow_origin = headers
-        .get("access-control-allow-origin")
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_string);
-    let shared = match mode {
-        FetchMode::NoCors => true,
-        FetchMode::SameOrigin => same_origin(&request.page_url, &url),
-        FetchMode::Cors => {
-            if hop_anonymous(credentials, &request.page_url, &url) {
-                cors_allows_anonymous(&request.page_url, &url, allow_origin.as_deref())
-            } else {
-                cors_allows(&request.page_url, &url, allow_origin.as_deref())
-            }
-        }
-    };
-    if !shared {
-        return network_error(
-            id,
-            generation,
-            &format!("the answer from {url} was not shared with this origin"),
-        );
+    // The share check ran on this answer inside the hop loop, like every
+    // other hop's. What is left is the shape the page sees: a `no-cors`
+    // answer is opaque, everything else arrives as it came.
+    if mode == FetchMode::NoCors {
+        return opaque_result(id, generation);
     }
 
     // The Response's headers hide `Set-Cookie` the way XHR's do: a page
@@ -996,6 +1003,89 @@ async fn fetch_with_scopes(request: PendingFetch) -> FetchResult {
                 error: None,
             }
         }
+    }
+}
+
+/// Whether one hop's answer may be read, by the request's `mode` and the
+/// hop's credentials.
+///
+/// The share check runs on every answer the hop loop sees, the redirect
+/// hops included: a hop's answer is as unshared as a final one. Which rule
+/// applies is the same split the final answer used to get:
+/// - `same-origin` reads only a same-origin answer.
+/// - `cors` (the default) goes through the CORS gate. A hop that carried
+///   the cookie jar — `include` anywhere, `same-origin` on a same-origin
+///   hop — must be named exactly — `*` is refused, as in a browser. A hop
+///   that went out without credentials — `omit` anywhere, and every
+///   cross-origin hop of a `same-origin` request — can be satisfied by
+///   `*`, because it carried nothing to protect.
+///
+/// `no-cors` skips the check — the request goes out whatever the answer's
+/// origin says — but its answer is opaque ([`opaque_result`]), so there is
+/// nothing for the page to read here.
+fn hop_allowed(
+    mode: FetchMode,
+    hop_anonymous: bool,
+    page_url: &str,
+    url: &str,
+    allow_origin: Option<&str>,
+) -> bool {
+    match mode {
+        FetchMode::NoCors => true,
+        FetchMode::SameOrigin => same_origin(page_url, url),
+        FetchMode::Cors => {
+            if hop_anonymous {
+                cors_allows_anonymous(page_url, url, allow_origin)
+            } else {
+                cors_allows(page_url, url, allow_origin)
+            }
+        }
+    }
+}
+
+/// Save a hop's `Set-Cookie` answers into the shared jar.
+///
+/// Only called once that hop's share check passed and the request was not
+/// `omit`: an answer a request must not read must not change the jar
+/// either — that is how a CORS-refused response used to reach it. The
+/// jar-less clients every hop rides save nothing themselves, so this is
+/// the one place the jar is touched, and per hop, so a later hop's request
+/// sees what an earlier hop's answer set.
+fn save_hop_cookies(response: &reqwest::Response, url: &str, credentials: Credentials) {
+    if credentials == Credentials::Omit {
+        return;
+    }
+    let headers: Vec<reqwest::header::HeaderValue> = response
+        .headers()
+        .get_all(reqwest::header::SET_COOKIE)
+        .iter()
+        .cloned()
+        .collect();
+    if headers.is_empty() {
+        return;
+    }
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return;
+    };
+    let jar = crate::network::cookie_jar();
+    reqwest::cookie::CookieStore::set_cookies(&**jar, &mut headers.iter(), &parsed);
+    crate::network::save_cookies();
+}
+
+/// The opaque answer a `no-cors` fetch resolves with: status 0, no
+/// headers, no body, no URL — what a browser hands the page for an answer
+/// it did not agree to share. The request did go out; the page learns
+/// nothing from it beyond that it happened.
+fn opaque_result(id: FetchId, generation: u64) -> FetchResult {
+    FetchResult {
+        id,
+        generation,
+        ok: true,
+        status: 0,
+        headers: String::new(),
+        text: String::new(),
+        url: String::new(),
+        error: None,
     }
 }
 
@@ -1569,9 +1659,9 @@ access-control-allow-origin: *\r\ncontent-length: 10\r\n\r\nthe answer";
         refused_server.await.expect("redirect server");
 
         // With no policy in the way, the same omit fetch walks the
-        // redirect itself — every hop examined, every hop allowed — and
-        // the CORS gate judges the answer against the FINAL url, where
-        // the `*` share is a valid anonymous share.
+        // redirect itself — every hop examined against its own origin,
+        // every hop's gate passed — and the final answer's `*` share is
+        // a valid anonymous share.
         let walked = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
@@ -1638,6 +1728,108 @@ access-control-allow-origin: *\r\ncontent-length: 10\r\n\r\nthe answer";
     }
 
     #[tokio::test]
+    async fn a_redirect_hop_without_a_share_is_refused_at_the_hop() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let first = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let second = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let first_addr = first.local_addr().expect("local address");
+        let second_addr = second.local_addr().expect("local address");
+
+        // The page's own origin points at a second server, which points
+        // back home. The second server's answer carries no share header:
+        // the gate judges the hop's answer itself, so the walk stops there
+        // even though the final answer the walk would have reached — a
+        // same-origin 200 — is readable. A walk that gated only the final
+        // URL would have followed through and read it.
+        let first_server = tokio::spawn(async move {
+            let (mut socket, _) = first.accept().await.expect("accept");
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                let n = socket.read(&mut chunk).await.expect("read");
+                if n == 0 {
+                    break;
+                }
+                request.extend_from_slice(&chunk[..n]);
+                if request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let response = format!(
+                "HTTP/1.1 302 Found\r\nlocation: http://{second_addr}/mid\r\ncontent-length: 0\r\n\r\n"
+            );
+            socket.write_all(response.as_bytes()).await.expect("write");
+            socket.flush().await.expect("flush");
+        });
+        // The answer under judgment: a 302 back to the page's origin, but
+        // with no `Access-Control-Allow-Origin` — a hop's answer is as
+        // unshared as a final one.
+        let second_server = tokio::spawn(async move {
+            let (mut socket, _) = second.accept().await.expect("accept");
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                let n = socket.read(&mut chunk).await.expect("read");
+                if n == 0 {
+                    break;
+                }
+                request.extend_from_slice(&chunk[..n]);
+                if request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let response = format!(
+                "HTTP/1.1 302 Found\r\nlocation: http://{first_addr}/final\r\ncontent-length: 0\r\n\r\n"
+            );
+            socket.write_all(response.as_bytes()).await.expect("write");
+            socket.flush().await.expect("flush");
+        });
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        perform(
+            PendingFetch {
+                id: 1,
+                generation: current_generation(),
+                page_url: format!("http://{first_addr}/"),
+                csp: None,
+                method: "GET".to_string(),
+                url: format!("http://{first_addr}/start"),
+                headers: vec![],
+                body: None,
+                credentials: Credentials::default(),
+                mode: FetchMode::default(),
+            },
+            tx,
+        )
+        .await;
+        let result = rx.try_recv().expect("a result");
+        assert!(
+            !result.ok,
+            "a hop whose answer is unshared must stop the walk"
+        );
+        assert_eq!(result.status, 0);
+        let error = result.error.expect("a rejection reason");
+        assert!(
+            error.contains("was not shared with this origin"),
+            "the refusal must say the hop's answer was not shared, got: {error}"
+        );
+        assert!(
+            error.contains(&format!("http://{second_addr}/mid")),
+            "the refusal must name the hop that was judged, got: {error}"
+        );
+
+        // Both servers were reached: the hop went out and its answer is
+        // what the gate judged, not a refusal before the send.
+        first_server.await.expect("first server");
+        second_server.await.expect("second server");
+    }
+
+    #[tokio::test]
     async fn a_same_origin_mode_redirect_to_another_origin_is_refused_before_the_hop_is_sent() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -1653,9 +1845,8 @@ access-control-allow-origin: *\r\ncontent-length: 10\r\n\r\nthe answer";
         // The page and the first server share an origin; the redirect
         // points at another one (a different port is a different origin).
         // `same-origin` mode must refuse the hop BEFORE the request goes
-        // out: sending it first would ask the other origin for an answer
-        // that can never be read — and with `credentials: 'include'` the
-        // jar's cookies would have ridden along on the way out.
+        // out: the mode keeps the request inside the page's own origin,
+        // and the other origin's answer could never be read under it.
         let start_server = tokio::spawn(async move {
             let (mut socket, _) = start.accept().await.expect("accept");
             let mut request = Vec::new();
@@ -1762,8 +1953,9 @@ access-control-allow-origin: *\r\ncontent-length: 10\r\n\r\nthe answer";
         let quiet_addr = quiet.local_addr().expect("local address");
 
         // The named server also sets a cookie: the Response's headers must
-        // not expose it. The wildcard request carries the cookie jar
-        // (`credentials: 'include'`), so `*` is not a share it may read.
+        // not expose it. The wildcard request is credentialed
+        // (`credentials: 'include'`), so its hop's gate is the exact-match
+        // rule: `*` is not a share it may read.
         let named_server = tokio::spawn(serve_once(
             named,
             "access-control-allow-origin: http://example.test\r\nset-cookie: session=abc; path=/\r\n",
@@ -1822,7 +2014,7 @@ access-control-allow-origin: *\r\ncontent-length: 10\r\n\r\nthe answer";
         let result = rx.try_recv().expect("a result");
         assert!(
             !result.ok,
-            "the request carried cookies, so a `*` share is a network error"
+            "a credentialed hop demands the origin named exactly, so a `*` share is a network error"
         );
         assert_eq!(result.status, 0);
         assert_eq!(result.text, "");
@@ -2023,9 +2215,16 @@ access-control-allow-origin: *\r\ncontent-length: 10\r\n\r\nthe answer";
         )
         .await;
         let result = rx.try_recv().expect("a result");
-        assert!(result.ok, "no-cors skips the CORS gate");
-        assert_eq!(result.status, 200);
-        assert_eq!(result.text, "the answer");
+        // The request went out whatever the answer says — but the answer
+        // itself comes back opaque: the promise resolves (ok), while the
+        // status, headers, body and url all stay empty. The page learns
+        // only that the request happened.
+        assert!(result.ok, "the request happened, so the promise resolves");
+        assert_eq!(result.status, 0, "a no-cors answer is opaque");
+        assert_eq!(result.text, "");
+        assert_eq!(result.headers, "");
+        assert_eq!(result.url, "");
+        assert!(result.error.is_none());
 
         server.await.expect("server");
     }
