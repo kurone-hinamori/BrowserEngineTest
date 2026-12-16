@@ -86,12 +86,16 @@ static WEB_FONTS: std::sync::Mutex<Vec<WebFont>> = std::sync::Mutex::new(Vec::ne
 /// `css_family` is the name from the `@font-face` rule, which need not match
 /// the family name inside the file; the mapping between them is resolved when
 /// a renderer registers the font.
+///
+/// Several files may share one `css_family` — that is what `@font-face` rules
+/// for the regular, bold and italic faces of a typeface look like. Every file
+/// is kept: files whose internal family name matches are merged into one
+/// family carrying all of them, and the shaper then picks among the faces by
+/// weight and style. Keeping only the first file would leave bold text
+/// synthesised from the regular face.
 pub fn register_web_font(css_family: &str, sfnt: Vec<u8>) {
     let mut fonts = WEB_FONTS.lock().unwrap();
     let css_family = css_family.to_ascii_lowercase();
-    if fonts.iter().any(|f| f.css_family == css_family) {
-        return;
-    }
     fonts.push(WebFont {
         css_family,
         data: std::sync::Arc::new(sfnt),
@@ -114,9 +118,11 @@ pub struct TextRenderer {
     font_ctx: FontContext,
     /// Layout context for caching/scratch space.
     layout_ctx: LayoutContext<()>,
-    /// Maps a lowercased `@font-face` family to the family name the font file
-    /// actually registered itself under.
-    web_font_aliases: rustc_hash::FxHashMap<String, String>,
+    /// Maps a lowercased `@font-face` family to the family names the downloaded
+    /// files actually registered themselves under. A CSS family can map to
+    /// more than one internal name — when its faces declare different ones —
+    /// listed here in registration order.
+    web_font_aliases: rustc_hash::FxHashMap<String, Vec<String>>,
     /// System families that cover CJK, appended to the stack for runs that
     /// need them. See [`TextRenderer::resolve_stack`].
     cjk_fallback: Vec<String>,
@@ -223,15 +229,35 @@ impl TextRenderer {
                 .collection
                 .register_fonts(font.data.as_ref().clone());
             // A font file names its own family, which is often — but not
-            // always — what the @font-face rule called it. Record the real name
-            // so the CSS name can be rewritten to it at lookup time.
-            let Some((family_id, _)) = registered.first() else {
+            // always — what the @font-face rule called it. Record every name
+            // the file registered itself under so the CSS name can be
+            // rewritten to them at lookup time. Faces sharing an internal
+            // name merge into one family carrying all of them; faces with
+            // different internal names each become an entry the stack can
+            // fall through to, in registration order.
+            let mut names: Vec<String> = Vec::new();
+            for (family_id, _) in &registered {
+                if let Some(name) = self.font_ctx.collection.family_name(*family_id) {
+                    let name = name.to_string();
+                    if !names.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
+                        names.push(name);
+                    }
+                }
+            }
+            if names.is_empty() {
                 log::warn!("web font '{}' registered no families", font.css_family);
                 continue;
-            };
-            if let Some(name) = self.font_ctx.collection.family_name(*family_id) {
-                self.web_font_aliases
-                    .insert(font.css_family.clone(), name.to_string());
+            }
+            // More than one @font-face rule can share a CSS family; merge
+            // into whatever is already recorded for it.
+            let entry = self
+                .web_font_aliases
+                .entry(font.css_family.clone())
+                .or_default();
+            for name in names {
+                if !entry.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
+                    entry.push(name);
+                }
             }
         }
         // A stack that fell through to a system face may now resolve to a
@@ -243,8 +269,11 @@ impl TextRenderer {
     ///
     /// Two rewrites happen here:
     ///
-    /// * an `@font-face` family becomes the name the downloaded file actually
-    ///   registered itself under, which need not be what the CSS called it;
+    /// * an `@font-face` family becomes the name(s) the downloaded file(s)
+    ///   actually registered themselves under, which need not be what the CSS
+    ///   called them; a family whose faces declared different internal names
+    ///   expands to all of them, in registration order, so the shaper can try
+    ///   each;
     /// * a CJK family is appended when the run contains CJK characters.
     ///
     /// The second is not redundant with the shaper's own fallback. The shaper
@@ -262,19 +291,21 @@ impl TextRenderer {
         }
 
         let mut changed = needs_cjk;
-        let mut families: Vec<String> = stack
-            .split(',')
-            .map(|entry| {
-                let name = entry.trim();
-                match self.web_font_aliases.get(&name.to_ascii_lowercase()) {
-                    Some(actual) => {
-                        changed = true;
-                        actual.clone()
+        let mut families: Vec<String> = Vec::new();
+        for entry in stack.split(',') {
+            let name = entry.trim();
+            match self.web_font_aliases.get(&name.to_ascii_lowercase()) {
+                Some(aliases) => {
+                    changed = true;
+                    for alias in aliases {
+                        if !families.iter().any(|f| f.eq_ignore_ascii_case(alias)) {
+                            families.push(alias.clone());
+                        }
                     }
-                    None => name.to_string(),
                 }
-            })
-            .collect();
+                None => families.push(name.to_string()),
+            }
+        }
 
         if needs_cjk {
             for name in &self.cjk_fallback {
@@ -798,6 +829,60 @@ impl TextRenderer {
 mod tests {
     use super::*;
 
+    /// Serialises the tests that touch the process-wide `WEB_FONTS` list so
+    /// their count assertions cannot race each other. No other test in the
+    /// crate registers web fonts, so this lock is never contended outside
+    /// this group.
+    static WEB_FONT_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Build a minimal sfnt carrying only a `name` table with a single
+    /// nameID 1 (family name) record — enough for fontique to register the
+    /// file under `family_name`.
+    ///
+    /// fontique's scan reads the table directory and the name table only;
+    /// with head/os2/post absent, weight, style and width fall back to their
+    /// defaults. The record uses the Windows platform (3), English US
+    /// (0x0409) and UTF-16BE strings: that is the record fontique's
+    /// "English or first" ranking prefers, and read-fonts measures
+    /// `string_offset` from the start of the string storage — which for one
+    /// record sits right after it, hence offset 0.
+    fn build_name_only_font(family_name: &str) -> Vec<u8> {
+        let mut strings = Vec::new();
+        for unit in family_name.encode_utf16() {
+            strings.extend_from_slice(&unit.to_be_bytes());
+        }
+
+        // Name table, format 0: header, one 12-byte record, then the string.
+        let mut name_table = Vec::with_capacity(18 + strings.len());
+        name_table.extend_from_slice(&0u16.to_be_bytes()); // format
+        name_table.extend_from_slice(&1u16.to_be_bytes()); // count
+        name_table.extend_from_slice(&18u16.to_be_bytes()); // storage offset
+        name_table.extend_from_slice(&3u16.to_be_bytes()); // platform: Windows
+        name_table.extend_from_slice(&1u16.to_be_bytes()); // encoding: UTF-16BE
+        name_table.extend_from_slice(&0x0409u16.to_be_bytes()); // language: en-US
+        name_table.extend_from_slice(&1u16.to_be_bytes()); // nameID: family name
+        name_table.extend_from_slice(&(strings.len() as u16).to_be_bytes());
+        name_table.extend_from_slice(&0u16.to_be_bytes()); // offset into storage
+        name_table.extend_from_slice(&strings);
+
+        // sfnt wrapper: version 1.0, one table record, then the table itself.
+        // The header is 12 bytes and each table record 16, so the table data
+        // starts at 12 + 16 = 28.
+        let mut font = Vec::with_capacity(28 + name_table.len());
+        font.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        font.extend_from_slice(&1u16.to_be_bytes()); // numTables
+        font.extend_from_slice(&16u16.to_be_bytes()); // searchRange
+        font.extend_from_slice(&0u16.to_be_bytes()); // entrySelector
+        font.extend_from_slice(&0u16.to_be_bytes()); // rangeShift
+        font.extend_from_slice(b"name");
+        font.extend_from_slice(&0u32.to_be_bytes()); // checkSum, not verified
+        font.extend_from_slice(&28u32.to_be_bytes()); // offset
+        font.extend_from_slice(&(name_table.len() as u32).to_be_bytes());
+        font.extend_from_slice(&name_table);
+
+        font
+    }
+
     #[test]
     fn text_renderer_new() {
         let _renderer = TextRenderer::new();
@@ -872,9 +957,10 @@ mod tests {
         // The @font-face name and the family inside the file often differ; the
         // stack has to be rewritten or the lookup finds nothing.
         let mut renderer = TextRenderer::new();
-        renderer
-            .web_font_aliases
-            .insert("myicons".to_string(), "Font Awesome 6 Free".to_string());
+        renderer.web_font_aliases.insert(
+            "myicons".to_string(),
+            vec!["Font Awesome 6 Free".to_string()],
+        );
 
         assert_eq!(
             renderer.resolve_stack("MyIcons, sans-serif", "icons"),
@@ -884,6 +970,110 @@ mod tests {
             renderer.resolve_stack("Helvetica, serif", "text"),
             "Helvetica, serif",
             "families that are not web fonts are left alone"
+        );
+    }
+
+    #[test]
+    fn every_face_declared_under_one_css_family_is_kept() {
+        let _guard = WEB_FONT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        // Bold and italic @font-face rules share the CSS family of the
+        // regular one; dropping all but the first file would leave the
+        // shaper synthesising the other faces from the regular one.
+        let before = web_font_count();
+        register_web_font(
+            "aruto fixture face family",
+            build_name_only_font("Aruto Fixture Face Regular"),
+        );
+        register_web_font(
+            "ARUTO Fixture Face Family",
+            build_name_only_font("Aruto Fixture Face Bold"),
+        );
+        register_web_font(
+            "aruto fixture face family",
+            build_name_only_font("Aruto Fixture Face Italic"),
+        );
+        assert_eq!(
+            web_font_count() - before,
+            3,
+            "every @font-face file is kept, whatever its css family casing"
+        );
+
+        let renderer = TextRenderer::new();
+        let aliases = renderer
+            .web_font_aliases
+            .get("aruto fixture face family")
+            .expect("the css family is recorded");
+        assert_eq!(
+            aliases,
+            &vec![
+                "Aruto Fixture Face Regular".to_string(),
+                "Aruto Fixture Face Bold".to_string(),
+                "Aruto Fixture Face Italic".to_string(),
+            ],
+            "all internal names are recorded, in registration order"
+        );
+    }
+
+    #[test]
+    fn faces_sharing_an_internal_name_merge_into_one_family() {
+        let _guard = WEB_FONT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let before = web_font_count();
+        register_web_font(
+            "aruto fixture merge family",
+            build_name_only_font("Aruto Fixture Merge Face"),
+        );
+        register_web_font(
+            "aruto fixture merge family",
+            build_name_only_font("Aruto Fixture Merge Face"),
+        );
+        assert_eq!(web_font_count() - before, 2);
+
+        let mut renderer = TextRenderer::new();
+        // fontique merges files whose internal family name matches into one
+        // family carrying every face, so the shaper can pick by weight and
+        // style instead of synthesising them.
+        let family = renderer
+            .font_ctx
+            .collection
+            .family_by_name("Aruto Fixture Merge Face")
+            .expect("the merged family is registered");
+        assert_eq!(
+            family.fonts().len(),
+            2,
+            "both faces are in the one family, not two families of one"
+        );
+
+        // The css family still expands to a single internal name: the
+        // duplicate registration must not duplicate the alias.
+        assert_eq!(
+            renderer
+                .web_font_aliases
+                .get("aruto fixture merge family")
+                .expect("the css family is recorded"),
+            &vec!["Aruto Fixture Merge Face".to_string()],
+            "duplicate internal names are deduplicated"
+        );
+    }
+
+    #[test]
+    fn a_css_family_expands_to_every_internal_name_its_faces_declared() {
+        let _guard = WEB_FONT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        register_web_font(
+            "aruto fixture expand family",
+            build_name_only_font("Aruto Fixture Expand Alpha"),
+        );
+        register_web_font(
+            "aruto fixture expand family",
+            build_name_only_font("Aruto Fixture Expand Beta"),
+        );
+
+        let renderer = TextRenderer::new();
+        // Faces that declare different internal names become separate
+        // families; the css name must expand to all of them, in registration
+        // order, so the shaper can try each until one fully covers the run.
+        assert_eq!(
+            renderer.resolve_stack("Aruto Fixture Expand Family, sans-serif", "text"),
+            "Aruto Fixture Expand Alpha, Aruto Fixture Expand Beta, sans-serif"
         );
     }
 
