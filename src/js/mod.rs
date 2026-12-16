@@ -3,6 +3,7 @@ pub mod dom;
 pub mod dragdrop;
 pub mod fetch;
 pub mod navigator;
+pub mod observers;
 pub mod storage;
 pub mod timers;
 pub mod websocket;
@@ -48,6 +49,8 @@ pub fn init_js_engine_with_arena(arena: dom::SharedArena) -> Context {
     }
     if let Err(e) = fetch::install(&mut context) {
         error!("Failed to install fetch bindings: {}", e);
+    if let Err(e) = observers::install(&mut context) {
+        error!("Failed to install observer bindings: {}", e);
     }
     info!("Initialized Boa JavaScript engine with DOM arena.");
     context

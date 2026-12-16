@@ -1,0 +1,1668 @@
+//! DOM MutationObserver, IntersectionObserver and ResizeObserver.
+//!
+//! The three observer kinds share one shape, and it is the division of
+//! labour [`super::timers`] makes: a script registers interest here, and the
+//! window thread — which owns the frame loop — decides when the thing being
+//! watched has changed and delivers it. A callback therefore never runs in the
+//! middle of the script that registered it, and a delivery is always part of
+//! a pump step.
+//!
+//! * MutationObserver: the arena's mutation methods
+//!   (`DomArena::set_text_content`, `set_attribute`, `remove_attribute`) push
+//!   a raw record here; at pump time each observer filters the records
+//!   against its `observe()` targets and options and runs its callback as
+//!   `callback(records, observer)`.
+//! * IntersectionObserver / ResizeObserver: at pump time each observer
+//!   measures its targets (layout rect or content rect) and compares against
+//!   its last delivered state; a change runs the callback as
+//!   `callback(entries, observer)`, one entry per target.
+//!
+//! # What a record carries
+//!
+//! Every DOM mutation in this engine funnels through the three arena methods
+//! above, so those are the only mutations recorded. Each record stores the
+//! document generation it belongs to; a pump drops records whose generation is
+//! no longer current, so a queued mutation is never delivered on a later
+//! document.
+//!
+//! # Known limits
+//!
+//! This is a working subset of the three observers, not their full
+//! specifications. What is left out is left out on purpose:
+//!
+//! * **MutationObserver** — `characterData` observations are accepted but
+//!   never fire: text changes replace the whole child list, which the
+//!   `childList` path already reports. `previousSibling` and `nextSibling` on
+//!   a record are always `null` — the arena does not track sibling order at
+//!   mutation time. Records report `type`, `target`, `addedNodes` /
+//!   `removedNodes` and, for attribute records, `attributeName`,
+//!   `attributeNamespace` (always `null`) and `oldValue`.
+//! * **IntersectionObserver** — only `root: null` (the viewport) is
+//!   supported; any other root throws a `TypeError`. `rootMargin` is accepted
+//!   and ignored. `intersectionRatio` is the overlap area divided by the
+//!   target's layout area (1.0 when the target has no box), and `time` is
+//!   always 0: the engine has no `performance` clock to read.
+//! * **ResizeObserver** — entries carry `target` and `contentRect` only; the
+//!   box-size arrays (`borderBoxSize`, `contentBoxSize`, `devicePixelContentBoxSize`)
+//!   are not reported.
+//! * `takeRecords()` on the two measurement observers returns an empty
+//!   array: their entries are derived from the current state, not queued, so
+//!   there is never anything to take.
+
+use std::cell::RefCell;
+
+use boa_engine::{
+    Context, JsError, JsObject, JsResult, JsString, JsValue, NativeFunction, js_string,
+    object::{FunctionObjectBuilder, ObjectInitializer},
+    object::builtins::JsArray,
+    property::Attribute,
+};
+use rustc_hash::FxHashMap;
+
+use crate::html::{DomArena, DomHandle, NodeId};
+use crate::layout::{LayoutNode, Rect, find_layout_box_by_dom_id, find_layout_rect_by_dom_id};
+
+pub type ObserverId = u32;
+
+/// Which kind of observer an observation belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ObserverKind {
+    Mutation,
+    Intersection,
+    Resize,
+}
+
+/// One `(observer, target)` pair an `observe()` call registered.
+///
+/// All three kinds share this one struct: they differ in what is watched and
+/// what a "change" means, but the bookkeeping — who asked, for what, and what
+/// was last delivered — is the same.
+#[derive(Clone)]
+struct Observation {
+    kind: ObserverKind,
+    observer_id: ObserverId,
+    node_id: u32,
+    /// The document generation the observation was made under. A pump skips
+    /// (and never delivers) observations from an earlier generation.
+    generation: u64,
+    // --- MutationObserver options ---
+    /// Watch the target's child list.
+    child_list: bool,
+    /// Watch the target's attributes.
+    attributes: bool,
+    /// Record the old value of changed attributes.
+    attribute_old_value: bool,
+    /// `attributeFilter`: the attribute names to watch. Empty means all.
+    attribute_filter: Vec<String>,
+    /// Watch descendants too.
+    subtree: bool,
+    // --- IntersectionObserver options ---
+    /// The thresholds, ascending. Default `[0.0]`.
+    thresholds: Vec<f64>,
+    // --- Last delivered state ---
+    /// The last delivered `isIntersecting` value (IntersectionObserver), so a
+    /// flip is what delivers.
+    last_isect: Option<bool>,
+    /// The last delivered number of satisfied thresholds
+    /// (IntersectionObserver), so a threshold crossing delivers.
+    last_count: Option<u32>,
+    /// The last delivered content-rect size (ResizeObserver), so a size
+    /// change delivers.
+    last_size: Option<(f32, f32)>,
+    // --- The callback side ---
+    callback: JsObject,
+    observer_obj: JsObject,
+}
+
+impl Observation {
+    fn new(
+        kind: ObserverKind,
+        observer_id: ObserverId,
+        node_id: u32,
+        generation: u64,
+        callback: JsObject,
+        observer_obj: JsObject,
+    ) -> Self {
+        Self {
+            kind,
+            observer_id,
+            node_id,
+            generation,
+            child_list: false,
+            attributes: false,
+            attribute_old_value: false,
+            attribute_filter: Vec::new(),
+            subtree: false,
+            thresholds: vec![0.0],
+            last_isect: None,
+            last_count: None,
+            last_size: None,
+            callback,
+            observer_obj,
+        }
+    }
+
+    /// Does this observation watch a change on `node_id` at all?
+    ///
+    /// The mutation path uses this to drop records nobody asked for; the
+    /// measurement observers answer it themselves from the options.
+    fn matches(&self, node_id: u32) -> bool {
+        self.node_id == node_id || (self.subtree && arena_descendant_of(self.node_id, node_id))
+    }
+}
+
+/// Is `node_id` a descendant of `ancestor_id` in the current arena?
+fn arena_descendant_of(ancestor_id: u32, node_id: u32) -> bool {
+    crate::js::dom::with_active_arena(|arena| {
+        let mut current = match arena.get(DomHandle(NodeId::from_raw(node_id))) {
+            Some(node) => node.parent_id(),
+            None => return false,
+        };
+        while let Some(parent) = current {
+            if parent == ancestor_id {
+                return true;
+            }
+            current = arena
+                .get(DomHandle(NodeId::from_raw(parent)))
+                .and_then(|node| node.parent_id());
+        }
+        false
+    })
+    .unwrap_or(false)
+}
+
+/// A raw mutation, recorded the moment it happens.
+///
+/// This is what the arena's mutation methods push and what the pump filters:
+/// plain data, no JS values, tagged with the generation it belongs to.
+struct RawRecord {
+    generation: u64,
+    target: u32,
+    kind: RecordKind,
+}
+
+/// What changed on a record's target.
+#[derive(Clone)]
+enum RecordKind {
+    /// The child list changed: which children were added, which removed.
+    ChildList {
+        added: Vec<u32>,
+        removed: Vec<u32>,
+    },
+    /// An attribute was set or removed.
+    Attribute {
+        name: String,
+        old_value: Option<String>,
+    },
+}
+
+/// A constructed observer whose callback waits for its first `observe()`.
+///
+/// `new MutationObserver(callback)` parks the callback and the instance here,
+/// keyed by the observer id, so `observe()` can build real observations and
+/// the kind stays readable before any target is observed. The entry lives
+/// until [`reset`]: an observer stays usable after `disconnect()`, as the
+/// spec allows.
+#[derive(Clone)]
+struct Parked {
+    callback: JsObject,
+    observer_obj: JsObject,
+    kind: ObserverKind,
+}
+
+thread_local! {
+    /// Every observation ever registered, by id.
+    static OBSERVATIONS: RefCell<FxHashMap<ObserverId, Observation>> =
+        RefCell::new(FxHashMap::default());
+    /// Constructed observers, by observer id, until reset.
+    static PARKED: RefCell<FxHashMap<ObserverId, Parked>> =
+        RefCell::new(FxHashMap::default());
+    /// Raw mutation records, in the order they happened. The pump filters
+    /// this down to what each observer asked for.
+    static RECORDS: RefCell<Vec<RawRecord>> = const { RefCell::new(Vec::new()) };
+    /// The next observer id to hand out.
+    static NEXT_OBSERVER_ID: std::cell::Cell<u32> = const { std::cell::Cell::new(1) };
+    /// The document generation observations belong to.
+    static GENERATION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The generation observations registered under belong to.
+pub fn current_generation() -> u64 {
+    GENERATION.with(|generation| generation.get())
+}
+
+/// Start a new document generation.
+///
+/// Returns the generation this document replaced. Mirrors
+/// [`super::xhr::advance_generation`]: the caller loads the new document, then
+/// restores the new generation with [`set_generation`].
+pub fn advance_generation() -> u64 {
+    GENERATION.with(|generation| {
+        let previous = generation.get();
+        generation.set(previous.wrapping_add(1));
+        previous
+    })
+}
+
+/// Put observations back on a given generation.
+///
+/// Paired with [`advance_generation`] around a framed-document build.
+pub fn set_generation(generation: u64) {
+    GENERATION.with(|slot| slot.set(generation));
+}
+
+/// Clear the observer tables.
+///
+/// Called when a page is replaced or torn down, alongside the timer and XHR
+/// resets. The generation is bumped so records queued under the old document
+/// are dropped even if they outlive the reset.
+pub fn reset() {
+    OBSERVATIONS.with(|observations| observations.borrow_mut().clear());
+    PARKED.with(|parked| parked.borrow_mut().clear());
+    RECORDS.with(|records| records.borrow_mut().clear());
+    GENERATION.with(|generation| {
+        generation.set(generation.get().wrapping_add(1));
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Mutation recording (called from the arena's mutation methods)
+// ---------------------------------------------------------------------------
+
+/// Record a child-list change on `target`.
+pub(crate) fn note_children_changed(target: u32, added: Vec<u32>, removed: Vec<u32>) {
+    if added.is_empty() && removed.is_empty() {
+        return;
+    }
+    RECORDS.with(|records| {
+        records.borrow_mut().push(RawRecord {
+            generation: current_generation(),
+            target,
+            kind: RecordKind::ChildList { added, removed },
+        });
+    });
+}
+
+/// Record an attribute change on `target`.
+pub(crate) fn note_attribute_changed(target: u32, name: &str, old_value: Option<String>) {
+    RECORDS.with(|records| {
+        records.borrow_mut().push(RawRecord {
+            generation: current_generation(),
+            target,
+            kind: RecordKind::Attribute {
+                name: name.to_string(),
+                old_value,
+            },
+        });
+    });
+}
+
+/// Whether any observation is registered at all.
+///
+/// The arena's mutation methods call this first: with no observers there is
+/// nothing to record, and the common case (a page with no observers) pays
+/// nothing.
+pub fn any_registered() -> bool {
+    OBSERVATIONS.with(|observations| !observations.borrow().is_empty())
+}
+
+// ---------------------------------------------------------------------------
+// The pump
+// ---------------------------------------------------------------------------
+
+/// The layout rect a measurement observer sees for a target.
+///
+/// Layout rects are in document (page) coordinates, so the root rect the pump
+/// builds from the scroll offset is too. A target with no box measures as an
+/// empty rect at the origin.
+fn target_rect(layout_root: &LayoutNode, node_id: u32) -> Rect {
+    find_layout_rect_by_dom_id(layout_root, node_id).unwrap_or(Rect::new(0.0, 0.0, 0.0, 0.0))
+}
+
+/// Run every observer whose target changed.
+///
+/// Called from the redraw cycle (through
+/// [`crate::page::Page::pump_observers`]), after timers and XHR have been
+/// delivered. `scroll` is the window's scroll offset; `view_width` and
+/// `view_height` are the viewport size. Returns whether any callback ran, so
+/// the caller can recompose.
+///
+/// The order is fixed: mutation records are filtered and delivered first (in
+/// observation order), then the measurement observers measure and deliver.
+/// Records queued *during* a mutation callback stay in the queue for the next
+/// pump, so a callback that mutates the DOM does not re-enter itself.
+pub fn pump(
+    context: &mut Context,
+    arena: &DomArena,
+    layout_root: &LayoutNode,
+    scroll: Option<(f32, f32)>,
+    view_width: f32,
+    view_height: f32,
+) -> bool {
+    let generation = current_generation();
+
+    // ---- MutationObserver: filter the raw records ----
+    //
+    // Each observation takes the records it matches, in order; the records it
+    // took are removed from the queue, so the next pump sees only what is
+    // left. Records from an earlier generation are dropped here.
+    let mut queued = RECORDS.with(|records| std::mem::take(&mut *records.borrow_mut()));
+    // Records from an earlier document generation are never delivered; drop
+    // them here so they cannot pile up in the queue.
+    queued.retain(|record| record.generation == generation);
+    let mut deliveries: Vec<(ObserverId, Vec<RawRecord>)> = Vec::new();
+    {
+        let observations = OBSERVATIONS.with(|observations| observations.borrow().clone());
+        for (obs_key, observation) in &observations {
+            if observation.kind != ObserverKind::Mutation || observation.generation != generation {
+                continue;
+            }
+            if !observation.child_list && !observation.attributes {
+                // Nothing this observation asked for can match a record; skip
+                // it so it cannot consume records another observer wants.
+                continue;
+            }
+            let mut matched = Vec::new();
+            queued.retain(|record| {
+                if !observation.matches(record.target) {
+                    return true;
+                }
+                // Consume only the records this observation's options can
+                // actually receive, mirroring `build_mutation_records`:
+                // ChildList needs `childList`, Attribute needs `attributes`
+                // and an `attributeFilter` match. Anything else stays queued
+                // for another observation.
+                let wanted = match &record.kind {
+                    RecordKind::ChildList { .. } => observation.child_list,
+                    RecordKind::Attribute { name, .. } => {
+                        observation.attributes
+                            && (observation.attribute_filter.is_empty()
+                                || observation.attribute_filter.iter().any(|f| f == name))
+                    }
+                };
+                if !wanted {
+                    return true;
+                }
+                matched.push(RawRecord {
+                    generation: record.generation,
+                    target: record.target,
+                    kind: record.kind.clone(),
+                });
+                false
+            });
+            if !matched.is_empty() {
+                // Key the delivery by the observation's own key in the table:
+                // several observations can share one observer, and the pump
+                // looks the observation up by this key below.
+                deliveries.push((*obs_key, matched));
+            }
+        }
+    }
+    // The queue is not put back: records nobody claimed (the observers were
+    // removed, or nothing matched them) are dropped here, so ignored
+    // mutations cannot pile up for the life of the document. The delivery
+    // loop below runs script, and a callback that mutates the DOM pushes
+    // fresh records into the now-empty queue; those survive for the next
+    // pump.
+
+    let mut delivered = false;
+
+    // Deliver mutation callbacks. Each observation's records are turned into
+    // JS record objects here, and the callback runs after the observation
+    // table is no longer borrowed.
+    for (obs_key, matched) in deliveries {
+        let observation =
+            OBSERVATIONS.with(|observations| observations.borrow().get(&obs_key).cloned());
+        let Some(observation) = observation else {
+            continue;
+        };
+        let records = build_mutation_records(context, arena, &observation, matched);
+        if records.is_empty() {
+            continue;
+        }
+        // Build the argument array before calling the callback: the callback
+        // takes `context` mutably, and the array build needs it too.
+        let array = JsArray::from_iter(
+            records
+                .into_iter()
+                .map(|record| JsValue::from(record))
+                .collect::<Vec<JsValue>>(),
+            context,
+        );
+        let value = JsValue::from(array);
+        // The standard signature is `callback(records, observer)`.
+        let observer_value = JsValue::from(observation.observer_obj.clone());
+        delivered |= deliver_callback(
+            context,
+            &observation.callback,
+            &observation.observer_obj,
+            &[value, observer_value],
+        );
+    }
+
+    // ---- IntersectionObserver / ResizeObserver: measure and deliver ----
+    //
+    // These read the layout and compare against the last delivered state, so
+    // no queue is involved: the state lives on the observation.
+    let measurement_ids: Vec<ObserverId> = OBSERVATIONS.with(|observations| {
+        observations
+            .borrow()
+            .iter()
+            .filter(|(_, observation)| {
+                observation.generation == generation
+                    && matches!(observation.kind, ObserverKind::Intersection | ObserverKind::Resize)
+            })
+            .map(|(id, _)| *id)
+            .collect()
+    });
+
+    // The root rect for IntersectionObserver: the viewport, in document
+    // coordinates. Layout rects are document coordinates (the painter applies
+    // the scroll at paint time), so the root is the viewport offset by the
+    // scroll. No scroll offset yet (tests, or a page that never scrolled)
+    // means the viewport at the origin.
+    let (scroll_x, scroll_y) = scroll.unwrap_or((0.0, 0.0));
+    let root_rect = Rect::new(scroll_x, scroll_y, view_width, view_height);
+
+    for observer_id in measurement_ids {
+        let observation =
+            OBSERVATIONS.with(|observations| observations.borrow().get(&observer_id).cloned());
+        let Some(observation) = observation else {
+            continue;
+        };
+        let target_rect = target_rect(layout_root, observation.node_id);
+        match observation.kind {
+            ObserverKind::Intersection => {
+                let Some(entry) = intersection_entry(&observation, observer_id, target_rect, root_rect) else {
+                    continue;
+                };
+                let value =
+                    JsValue::from(build_intersection_entry_object(context, &observation, entry));
+                // The standard signature is `callback(entries, observer)`.
+                let entries = JsArray::from_iter(vec![value], context);
+                let observer_value = JsValue::from(observation.observer_obj.clone());
+                delivered |= deliver_callback(
+                    context,
+                    &observation.callback,
+                    &observation.observer_obj,
+                    &[JsValue::from(entries), observer_value],
+                );
+                // The observation's state was updated inside the entry
+                // builder; nothing else to do here.
+            }
+            ObserverKind::Resize => {
+                let Some(entry) = resize_entry(&observation, observer_id, layout_root, observation.node_id) else {
+                    continue;
+                };
+                let value =
+                    JsValue::from(build_resize_entry_object(context, &observation, entry));
+                // The standard signature is `callback(entries, observer)`.
+                let entries = JsArray::from_iter(vec![value], context);
+                let observer_value = JsValue::from(observation.observer_obj.clone());
+                delivered |= deliver_callback(
+                    context,
+                    &observation.callback,
+                    &observation.observer_obj,
+                    &[JsValue::from(entries), observer_value],
+                );
+            }
+            ObserverKind::Mutation => {}
+        }
+    }
+
+    delivered
+}
+
+/// One IntersectionObserver entry's measured state, before it is turned into
+/// a JS object. The measured rects travel with the state so the entry builder
+/// does not need to measure again (or reach for the arena).
+struct IntersectionState {
+    isect: bool,
+    ratio: f64,
+    intersection_rect: Rect,
+    /// The target's layout rect (`boundingClientRect`).
+    target_rect: Rect,
+    /// The root's rect (`rootBounds`): the viewport in document coordinates.
+    root_rect: Rect,
+}
+
+/// Measure a target against the root and decide whether to deliver.
+///
+/// Returns `None` when nothing changed since the last delivery. The first
+/// delivery always happens (the state starts as `None`), matching the spec:
+/// an observer reports its target's state once it starts watching.
+fn intersection_entry(
+    observation: &Observation,
+    obs_key: ObserverId,
+    target: Rect,
+    root: Rect,
+) -> Option<IntersectionState> {
+    let intersection = target.intersect(&root).unwrap_or(Rect::new(0.0, 0.0, 0.0, 0.0));
+    let isect = intersection.area() > 0.0;
+    let ratio = if target.area() > 0.0 {
+        (intersection.area() as f64 / target.area() as f64).clamp(0.0, 1.0)
+    } else {
+        if isect { 1.0 } else { 0.0 }
+    };
+    let count = observation
+        .thresholds
+        .iter()
+        .filter(|threshold| ratio >= **threshold)
+        .count() as u32;
+
+    let changed = observation.last_isect != Some(isect) || observation.last_count != Some(count);
+    if !changed {
+        return None;
+    }
+    // Record the new state before the callback runs: a callback that reads
+    // the observation sees what was just delivered. The table is keyed by the
+    // observation's own key, not by the shared observer-instance id.
+    OBSERVATIONS.with(|observations| {
+        if let Some(stored) = observations.borrow_mut().get_mut(&obs_key) {
+            stored.last_isect = Some(isect);
+            stored.last_count = Some(count);
+        }
+    });
+    Some(IntersectionState {
+        isect,
+        ratio,
+        intersection_rect: intersection,
+        target_rect: target,
+        root_rect: root,
+    })
+}
+
+/// One ResizeObserver entry's measured state, before it is turned into a JS
+/// object.
+struct ResizeState {
+    content: Rect,
+}
+
+/// Measure a target's content box and decide whether to deliver.
+///
+/// Returns `None` when the content-box size is unchanged since the last
+/// delivery. The first delivery always happens.
+fn resize_entry(
+    observation: &Observation,
+    obs_key: ObserverId,
+    layout_root: &LayoutNode,
+    node_id: u32,
+) -> Option<ResizeState> {
+    let content = find_layout_box_by_dom_id(layout_root, node_id)
+        .map(|found| found.content_box())
+        .unwrap_or(Rect::new(0.0, 0.0, 0.0, 0.0));
+    let changed = observation.last_size != Some((content.width, content.height));
+    if !changed {
+        return None;
+    }
+    // Keyed by the observation's own key, not the shared observer-instance id.
+    OBSERVATIONS.with(|observations| {
+        if let Some(stored) = observations.borrow_mut().get_mut(&obs_key) {
+            stored.last_size = Some((content.width, content.height));
+        }
+    });
+    Some(ResizeState { content })
+}
+
+/// Turn a raw record into the JS object a MutationObserver callback sees.
+///
+/// The record's `target` is a fresh element object; `addedNodes` and
+/// `removedNodes` are arrays of fresh element objects. Records the observer's
+/// options exclude (a `childList` record when `childList` is false, an
+/// attribute record when `attributes` is false or the name is filtered out)
+/// are skipped, so the array holds only what was asked for.
+fn build_mutation_records(
+    context: &mut Context,
+    arena: &DomArena,
+    observation: &Observation,
+    matched: Vec<RawRecord>,
+) -> Vec<JsObject> {
+    let mut records = Vec::new();
+    for record in matched {
+        match record.kind {
+            RecordKind::ChildList { added, removed } => {
+                if !observation.child_list {
+                    continue;
+                }
+                let Ok(target) = crate::js::dom::create_element_object(context, record.target)
+                else {
+                    continue;
+                };
+                let Ok(added_nodes) = build_node_array(context, arena, &added) else {
+                    continue;
+                };
+                let Ok(removed_nodes) = build_node_array(context, arena, &removed) else {
+                    continue;
+                };
+                let record_object = ObjectInitializer::new(context).build();
+                set_record_property(
+                    context,
+                    &record_object,
+                    "type",
+                    JsValue::from(js_string!("childList")),
+                );
+                set_record_property(context, &record_object, "target", target.into());
+                set_record_property(context, &record_object, "addedNodes", added_nodes.into());
+                set_record_property(context, &record_object, "removedNodes", removed_nodes.into());
+                set_record_property(context, &record_object, "attributeName", JsValue::null());
+                set_record_property(
+                    context,
+                    &record_object,
+                    "attributeNamespace",
+                    JsValue::null(),
+                );
+                set_record_property(context, &record_object, "oldValue", JsValue::null());
+                set_record_property(context, &record_object, "previousSibling", JsValue::null());
+                set_record_property(context, &record_object, "nextSibling", JsValue::null());
+                records.push(record_object);
+            }
+            RecordKind::Attribute { name, old_value } => {
+                if !observation.attributes {
+                    continue;
+                }
+                if !observation.attribute_filter.is_empty()
+                    && !observation.attribute_filter.iter().any(|f| f == &name)
+                {
+                    continue;
+                }
+                let Ok(target) = crate::js::dom::create_element_object(context, record.target)
+                else {
+                    continue;
+                };
+                let record_object = ObjectInitializer::new(context).build();
+                set_record_property(
+                    context,
+                    &record_object,
+                    "type",
+                    JsValue::from(js_string!("attributes")),
+                );
+                set_record_property(context, &record_object, "target", target.into());
+                // Build the empty arrays before the property calls: each call
+                // borrows `context` mutably, and the array build needs it too.
+                let empty_added = JsValue::from(JsArray::new(context));
+                let empty_removed = JsValue::from(JsArray::new(context));
+                set_record_property(context, &record_object, "addedNodes", empty_added);
+                set_record_property(context, &record_object, "removedNodes", empty_removed);
+                set_record_property(
+                    context,
+                    &record_object,
+                    "attributeName",
+                    JsValue::from(js_string!(name)),
+                );
+                set_record_property(
+                    context,
+                    &record_object,
+                    "attributeNamespace",
+                    JsValue::null(),
+                );
+                let old = match old_value {
+                    Some(value) if observation.attribute_old_value => {
+                        JsValue::from(js_string!(value))
+                    }
+                    _ => JsValue::null(),
+                };
+                set_record_property(context, &record_object, "oldValue", old);
+                set_record_property(context, &record_object, "previousSibling", JsValue::null());
+                set_record_property(context, &record_object, "nextSibling", JsValue::null());
+                records.push(record_object);
+            }
+        }
+    }
+    records
+}
+
+/// A JS array of element objects for a list of node ids.
+///
+/// Node ids that no longer exist in the arena (removed before the pump ran)
+/// are skipped rather than failing the whole record.
+fn build_node_array(
+    context: &mut Context,
+    arena: &DomArena,
+    ids: &[u32],
+) -> Result<JsArray, JsError> {
+    let mut array = JsArray::new(context);
+    for id in ids {
+        if arena.get(DomHandle(NodeId::from_raw(*id))).is_none() {
+            continue;
+        }
+        let element = crate::js::dom::create_element_object(context, *id)?;
+        array.push(JsValue::from(element), context)?;
+    }
+    Ok(array)
+}
+
+/// Set a property on a record object, ignoring failures.
+///
+/// Record objects are plain data the callback reads; a property that cannot
+/// be set (a frozen object, say) is not worth failing the whole record for.
+fn set_record_property(context: &mut Context, object: &JsObject, name: &str, value: JsValue) {
+    let _ = object.set(js_string!(name.to_string()), value, false, context);
+}
+
+/// Build the JS object for one IntersectionObserver entry.
+fn build_intersection_entry_object(
+    context: &mut Context,
+    observation: &Observation,
+    state: IntersectionState,
+) -> JsObject {
+    let target = crate::js::dom::create_element_object(context, observation.node_id)
+        .unwrap_or_else(|_| empty_element(context));
+    let object = ObjectInitializer::new(context).build();
+    set_record_property(context, &object, "target", target.into());
+    // Build the rects before the property calls: each call borrows `context`
+    // mutably, and the rect builds need it too.
+    let bounding = rect_value(context, &state.target_rect);
+    let root_bounds = rect_value(context, &state.root_rect);
+    let intersection = rect_value(context, &state.intersection_rect);
+    set_record_property(context, &object, "boundingClientRect", bounding);
+    set_record_property(context, &object, "rootBounds", root_bounds);
+    set_record_property(context, &object, "intersectionRect", intersection);
+    set_record_property(context, &object, "intersectionRatio", JsValue::from(state.ratio));
+    set_record_property(
+        context,
+        &object,
+        "isIntersecting",
+        JsValue::from(state.isect),
+    );
+    // `time` is always 0: the engine has no `performance` clock to read.
+    set_record_property(context, &object, "time", JsValue::from(0.0_f64));
+    object
+}
+
+/// Build the JS object for one ResizeObserver entry.
+fn build_resize_entry_object(
+    context: &mut Context,
+    observation: &Observation,
+    state: ResizeState,
+) -> JsObject {
+    let target = crate::js::dom::create_element_object(context, observation.node_id)
+        .unwrap_or_else(|_| empty_element(context));
+    let object = ObjectInitializer::new(context).build();
+    set_record_property(context, &object, "target", target.into());
+    // Build the rect before the property call: both borrow `context`.
+    let content = rect_value(context, &state.content);
+    set_record_property(context, &object, "contentRect", content);
+    object
+}
+
+/// A rect as a JS object with the eight rect properties.
+fn rect_value(context: &mut Context, rect: &Rect) -> JsValue {
+    let object = ObjectInitializer::new(context)
+        .property(js_string!("x"), rect.x as f64, Attribute::all())
+        .property(js_string!("y"), rect.y as f64, Attribute::all())
+        .property(js_string!("width"), rect.width as f64, Attribute::all())
+        .property(js_string!("height"), rect.height as f64, Attribute::all())
+        .property(js_string!("top"), rect.y as f64, Attribute::all())
+        .property(js_string!("right"), rect.right() as f64, Attribute::all())
+        .property(js_string!("bottom"), rect.bottom() as f64, Attribute::all())
+        .property(js_string!("left"), rect.x as f64, Attribute::all())
+        .build();
+    JsValue::from(object)
+}
+
+/// An empty element object, for when the arena cannot build one.
+fn empty_element(context: &mut Context) -> JsObject {
+    ObjectInitializer::new(context).build()
+}
+
+/// Run one observer callback, logging (not propagating) a throw.
+///
+/// Mirrors [`super::xhr::fire`]: a callback that throws is logged and the
+/// pump moves on. One bad observer must not stop the others.
+fn deliver_callback(
+    context: &mut Context,
+    callback: &JsObject,
+    this: &JsObject,
+    args: &[JsValue],
+) -> bool {
+    // `JsObject::call` takes the receiver as a `JsValue`; the clone is a
+    // handle copy, not an object copy.
+    let this = JsValue::from(this.clone());
+    if let Err(error) = callback.call(&this, args, context) {
+        log::warn!("observer callback threw: {error}");
+        return false;
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Registration API
+// ---------------------------------------------------------------------------
+
+/// Register an observation.
+///
+/// Shared by the three `observe()` implementations: the options are read from
+/// the JS option object, and the observation replaces any earlier one for the
+/// same `(observer, target)` pair.
+fn observe_node(
+    context: &mut Context,
+    observer_id: ObserverId,
+    node_id: u32,
+    kind: ObserverKind,
+    options: Option<&JsValue>,
+) -> JsResult<()> {
+    // The constructor parked the callback and the instance under the observer
+    // id; `observe()` reads them back to build the real observation. A missing
+    // entry means `observe()` ran on something that was never constructed.
+    let parked = PARKED.with(|parked| parked.borrow().get(&observer_id).cloned());
+    let Some(parked) = parked else {
+        return Err(JsError::from_opaque(JsValue::from(js_string!(
+            "observer is not registered"
+        ))));
+    };
+    let callback = parked.callback;
+    let observer_obj = parked.observer_obj;
+
+    let mut observation =
+        Observation::new(kind, observer_id, node_id, current_generation(), callback, observer_obj);
+    apply_options(context, kind, options, &mut observation)?;
+
+    OBSERVATIONS.with(|observations| {
+        let mut observations = observations.borrow_mut();
+        // Re-observing the same target replaces the earlier observation, so
+        // its options and state start fresh.
+        observations.retain(|_, existing| {
+            !(existing.observer_id == observer_id && existing.node_id == node_id)
+        });
+        observations.insert(next_id(), observation);
+        Ok::<(), JsError>(())
+    })
+    .and(Ok(()))
+}
+
+/// The next observer id to hand out.
+fn next_id() -> ObserverId {
+    NEXT_OBSERVER_ID.with(|id| {
+        let value = id.get();
+        id.set(value.wrapping_add(1));
+        value
+    })
+}
+
+/// Read an observer's options into an observation.
+fn apply_options(
+    context: &mut Context,
+    kind: ObserverKind,
+    options: Option<&JsValue>,
+    observation: &mut Observation,
+) -> JsResult<()> {
+    let Some(options) = options else {
+        return Ok(());
+    };
+    let Some(object) = options.as_object() else {
+        return Ok(());
+    };
+
+    match kind {
+        ObserverKind::Mutation => {
+            observation.child_list =
+                read_bool(context, &object, js_string!("childList"))?.unwrap_or(false);
+            observation.attributes =
+                read_bool(context, &object, js_string!("attributes"))?.unwrap_or(false);
+            observation.attribute_old_value = read_bool(
+                context,
+                &object,
+                js_string!("attributeOldValue"),
+            )?
+            .unwrap_or(false);
+            observation.subtree =
+                read_bool(context, &object, js_string!("subtree"))?.unwrap_or(false);
+            // `characterData` is accepted and ignored: text changes replace
+            // the child list, which the `childList` path already reports.
+            let filter = object.get(js_string!("attributeFilter"), context)?;
+            if let Some(obj) = filter.as_object() {
+                let array = JsArray::from_object(obj.clone())?;
+                let length = array.length(context)?;
+                for index in 0..length {
+                    let value = array.get(index, context)?;
+                    if let Some(name) = value.as_string() {
+                        observation
+                            .attribute_filter
+                            .push(name.to_std_string_escaped());
+                    }
+                }
+            }
+        }
+        ObserverKind::Intersection => {
+            // Only `root: null` (the viewport) is supported.
+            let root = object.get(js_string!("root"), context)?;
+            if !root.is_null_or_undefined() {
+                return Err(JsError::from_opaque(JsValue::from(js_string!(
+                    "IntersectionObserver: only root: null (the viewport) is supported"
+                ))));
+            }
+            // `rootMargin` is accepted and ignored (documented).
+            observation.thresholds = read_thresholds(context, &object)?;
+        }
+        ObserverKind::Resize => {}
+    }
+    Ok(())
+}
+
+/// Read a boolean option, tolerating a missing or non-boolean value.
+fn read_bool(context: &mut Context, object: &JsObject, name: JsString) -> JsResult<Option<bool>> {
+    let value = object.get(name, context)?;
+    Ok(value.as_boolean())
+}
+
+/// Read the `threshold` option: a number or an array, default `[0.0]`.
+fn read_thresholds(context: &mut Context, object: &JsObject) -> JsResult<Vec<f64>> {
+    let value = object.get(js_string!("threshold"), context)?;
+    if value.is_undefined() {
+        return Ok(vec![0.0]);
+    }
+    let mut thresholds = Vec::new();
+    if let Some(obj) = value.as_object() {
+        let array = JsArray::from_object(obj.clone())?;
+        let length = array.length(context)?;
+        for index in 0..length {
+            let entry = array.get(index, context)?;
+            if let Some(number) = entry.as_number() {
+                thresholds.push(number);
+            }
+        }
+    } else if let Some(number) = value.as_number() {
+        thresholds.push(number);
+    }
+    if thresholds.is_empty() {
+        thresholds.push(0.0);
+    }
+    thresholds.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    Ok(thresholds)
+}
+
+// ---------------------------------------------------------------------------
+// Install: the three constructors
+// ---------------------------------------------------------------------------
+
+/// Install the three observer constructors on the context and `window`.
+///
+/// Mirrors [`super::xhr::install`]: the constructors are registered as global
+/// properties and through `set_window_property`, so a script reaches them both
+/// bare and through `window`.
+pub fn install(context: &mut Context) -> Result<(), JsError> {
+    let realm = context.realm().clone();
+
+    let mutation_constructor = FunctionObjectBuilder::new(
+        &realm,
+        NativeFunction::from_fn_ptr(mutation_observer_constructor),
+    )
+    .name(js_string!("MutationObserver"))
+    .length(0)
+    .constructor(true)
+    .build();
+    let mutation_constructor = JsValue::from(mutation_constructor);
+
+    let intersection_constructor = FunctionObjectBuilder::new(
+        &realm,
+        NativeFunction::from_fn_ptr(intersection_observer_constructor),
+    )
+    .name(js_string!("IntersectionObserver"))
+    .length(0)
+    .constructor(true)
+    .build();
+    let intersection_constructor = JsValue::from(intersection_constructor);
+
+    let resize_constructor = FunctionObjectBuilder::new(
+        &realm,
+        NativeFunction::from_fn_ptr(resize_observer_constructor),
+    )
+    .name(js_string!("ResizeObserver"))
+    .length(0)
+    .constructor(true)
+    .build();
+    let resize_constructor = JsValue::from(resize_constructor);
+
+    // The three constructors share their prototype objects with their
+    // instances, so the prototype carries the methods.
+    for (_name, constructor) in [
+        ("MutationObserver", &mutation_constructor),
+        ("IntersectionObserver", &intersection_constructor),
+        ("ResizeObserver", &resize_constructor),
+    ] {
+        let Some(object) = constructor.as_object() else {
+            continue;
+        };
+        let prototype = ObjectInitializer::new(context).build();
+        let _ = object.set(
+            js_string!("prototype"),
+            JsValue::from(prototype),
+            false,
+            context,
+        );
+    }
+
+    context.register_global_property(
+        js_string!("MutationObserver"),
+        mutation_constructor.clone(),
+        Attribute::all(),
+    )?;
+    crate::js::dom::set_window_property(context, "MutationObserver", mutation_constructor);
+
+    context.register_global_property(
+        js_string!("IntersectionObserver"),
+        intersection_constructor.clone(),
+        Attribute::all(),
+    )?;
+    crate::js::dom::set_window_property(
+        context,
+        "IntersectionObserver",
+        intersection_constructor,
+    );
+
+    context.register_global_property(
+        js_string!("ResizeObserver"),
+        resize_constructor.clone(),
+        Attribute::all(),
+    )?;
+    crate::js::dom::set_window_property(context, "ResizeObserver", resize_constructor);
+
+    Ok(())
+}
+
+/// `new MutationObserver(callback)`.
+///
+/// Creates the observer instance and stores its callback; `observe()` then
+/// registers the `(observer, target)` pairs. The instance carries `__obs_id`,
+/// the id every method reads back.
+fn mutation_observer_constructor(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    observer_constructor(this, args, ObserverKind::Mutation, context)
+}
+
+/// `new IntersectionObserver(callback[, options])`.
+fn intersection_observer_constructor(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    observer_constructor(this, args, ObserverKind::Intersection, context)
+}
+
+/// `new ResizeObserver(callback)`.
+fn resize_observer_constructor(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    observer_constructor(this, args, ObserverKind::Resize, context)
+}
+
+/// The shared constructor body: read the callback, build the instance.
+///
+/// The instance is a plain object carrying `__obs_id` (READONLY, like the XHR
+/// handle) and the four methods. The callback is parked under the observer id
+/// (see [`store_callback`]), not on the instance, so the instance stays a
+/// plain data object.
+fn observer_constructor(
+    this: &JsValue,
+    args: &[JsValue],
+    kind: ObserverKind,
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    if this.as_object().is_none() {
+        return Err(JsError::from_opaque(JsValue::from(js_string!(
+            "observer constructor called without new"
+        ))));
+    }
+
+    // The callback is the first argument; it must be callable. It is parked
+    // under the observer id so `observe()` can build real observations from
+    // it; the instance itself needs no property for it.
+    let callback = match args.first().and_then(JsValue::as_object) {
+        Some(object) if object.is_callable() => object.clone(),
+        _ => {
+            return Err(JsError::from_opaque(JsValue::from(js_string!(
+                "observer constructor needs a callback function"
+            ))));
+        }
+    };
+
+    let id = next_id();
+
+    let instance = ObjectInitializer::new(context)
+        .property(
+            js_string!("__obs_id"),
+            JsValue::new(id as f64),
+            boa_engine::property::Attribute::READONLY,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(observe_method),
+            js_string!("observe"),
+            2,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(unobserve_method),
+            js_string!("unobserve"),
+            1,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(disconnect_method),
+            js_string!("disconnect"),
+            0,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(take_records_method),
+            js_string!("takeRecords"),
+            0,
+        )
+        .build();
+
+    // Park the callback (and the instance, for `this`) under the observer id,
+    // so `observe()` can build the real observations from them.
+    store_callback(id, kind, callback, instance.clone());
+
+    Ok(JsValue::from(instance))
+}
+
+/// Park a constructed observer's callback and instance under its id.
+///
+/// The observation table needs the callback before any target is observed, so
+/// the constructor parks it here; `observe()` reads it back when it builds the
+/// real observations. The entry lives until [`reset`], so an observer stays
+/// usable after `disconnect()`.
+fn store_callback(
+    id: ObserverId,
+    kind: ObserverKind,
+    callback: JsObject,
+    observer_obj: JsObject,
+) {
+    PARKED.with(|parked| {
+        parked.borrow_mut().insert(
+            id,
+            Parked {
+                callback,
+                observer_obj,
+                kind,
+            },
+        );
+    });
+}
+
+/// `observer.observe(target[, options])`.
+fn observe_method(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let Some(id) = observer_id(this, context)? else {
+        return Err(JsError::from_opaque(JsValue::from(js_string!(
+            "observer.observe called on a non-observer"
+        ))));
+    };
+    let Some(target) = args.first() else {
+        return Err(JsError::from_opaque(JsValue::from(js_string!(
+            "observe() needs a target"
+        ))));
+    };
+    let Some(node_id) = node_id_of(target, context) else {
+        return Err(JsError::from_opaque(JsValue::from(js_string!(
+            "observe() target is not an element"
+        ))));
+    };
+    let kind = observer_kind(id);
+    observe_node(context, id, node_id, kind, args.get(1))?;
+    Ok(JsValue::undefined())
+}
+
+/// `observer.unobserve(target)`.
+fn unobserve_method(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let Some(id) = observer_id(this, context)? else {
+        return Ok(JsValue::undefined());
+    };
+    let Some(target) = args.first() else {
+        return Ok(JsValue::undefined());
+    };
+    let Some(node_id) = node_id_of(target, context) else {
+        return Ok(JsValue::undefined());
+    };
+    OBSERVATIONS.with(|observations| {
+        observations.borrow_mut().retain(|_, observation| {
+            !(observation.observer_id == id && observation.node_id == node_id)
+        });
+    });
+    Ok(JsValue::undefined())
+}
+
+/// `observer.disconnect()`.
+fn disconnect_method(this: &JsValue, _args: &[JsValue], _context: &mut Context) -> JsResult<JsValue> {
+    let Some(id) = observer_id(this, _context)? else {
+        return Ok(JsValue::undefined());
+    };
+    OBSERVATIONS.with(|observations| {
+        observations
+            .borrow_mut()
+            .retain(|_, observation| observation.observer_id != id);
+    });
+    Ok(JsValue::undefined())
+}
+
+/// `observer.takeRecords()`.
+///
+/// MutationObserver returns its queued records; the measurement observers
+/// return an empty array (their entries are derived from the current state,
+/// not queued).
+fn take_records_method(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let Some(id) = observer_id(this, context)? else {
+        return Ok(JsArray::new(context).into());
+    };
+    let kind = observer_kind(id);
+    if kind != ObserverKind::Mutation {
+        return Ok(JsArray::new(context).into());
+    }
+    // MutationObserver: the queued records for this observer, removed from
+    // the queue.
+    let generation = current_generation();
+    let mut matched = Vec::new();
+    RECORDS.with(|records| {
+        let mut records = records.borrow_mut();
+        records.retain(|record| {
+            if record.generation != generation {
+                return false;
+            }
+            let takes = OBSERVATIONS.with(|observations| {
+                observations.borrow().values().any(|observation| {
+                    observation.observer_id == id && observation.matches(record.target)
+                })
+            });
+            if takes {
+                matched.push(RawRecord {
+                    generation: record.generation,
+                    target: record.target,
+                    kind: record.kind.clone(),
+                });
+            }
+            !takes
+        });
+    });
+    // The records may span several observations of this one observer (each
+    // `observe()` call adds one); each record is returned once, built by the
+    // first observation of this instance that matches it.
+    let observations: Vec<Observation> = OBSERVATIONS.with(|observations| {
+        observations
+            .borrow()
+            .values()
+            .filter(|observation| observation.observer_id == id)
+            .cloned()
+            .collect()
+    });
+    let built = crate::js::dom::with_active_arena(|arena| {
+        let mut claimed = vec![false; matched.len()];
+        let mut records = Vec::new();
+        for observation in &observations {
+            let mut mine = Vec::new();
+            for (index, record) in matched.iter().enumerate() {
+                if claimed[index] || !observation.matches(record.target) {
+                    continue;
+                }
+                claimed[index] = true;
+                mine.push(RawRecord {
+                    generation: record.generation,
+                    target: record.target,
+                    kind: record.kind.clone(),
+                });
+            }
+            if mine.is_empty() {
+                continue;
+            }
+            records.extend(build_mutation_records(context, arena, observation, mine));
+        }
+        records
+    });
+    let Some(records) = built else {
+        // No arena is active: nothing to build element objects from.
+        return Ok(JsArray::new(context).into());
+    };
+    let array = JsArray::from_iter(
+        records
+            .into_iter()
+            .map(|record| JsValue::from(record))
+            .collect::<Vec<JsValue>>(),
+        context,
+    );
+    Ok(array.into())
+}
+
+/// The observer id an instance carries, if any.
+fn observer_id(this: &JsValue, context: &mut Context) -> JsResult<Option<ObserverId>> {
+    let Some(object) = this.as_object() else {
+        return Ok(None);
+    };
+    let value = object.get(js_string!("__obs_id"), context)?;
+    Ok(value.as_number().map(|n| n as ObserverId))
+}
+
+/// The kind of observer an id belongs to.
+///
+/// The kind was fixed at construction and lives in `PARKED`; observations
+/// carry a copy of it, but before the first `observe()` there are none.
+fn observer_kind(id: ObserverId) -> ObserverKind {
+    PARKED.with(|parked| parked.borrow().get(&id).map(|parked| parked.kind))
+        .unwrap_or(ObserverKind::Mutation)
+}
+
+/// The DOM node id an element object carries, if any.
+fn node_id_of(value: &JsValue, context: &mut Context) -> Option<u32> {
+    let object = value.as_object()?;
+    let node_id = object.get(js_string!("__node_id"), context).ok()?;
+    node_id.as_number().map(|n| n as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::page::Page;
+
+    /// A test page that clears the observer registry when it is dropped.
+    ///
+    /// Every parked callback and observer instance is a `JsObject` handle
+    /// into the page's boa context, and the context owns the GC heap those
+    /// handles point at. Dropping the page frees that heap, so the handles
+    /// must be released while the context is still alive. `Drop::drop` runs
+    /// before the `page` field is dropped — exactly that point — so the
+    /// registry is cleared on live GC boxes instead of on freed memory.
+    ///
+    /// Without this the handles outlive the heap and their eventual release
+    /// decrements freed memory: a use-after-free that only faults when the
+    /// recycled bytes happen to read as a zero ref-count, which is why it
+    /// surfaced as a rare, order-dependent panic between tests.
+    struct TestPage {
+        page: Page,
+    }
+
+    impl std::ops::Deref for TestPage {
+        type Target = Page;
+        fn deref(&self) -> &Page {
+            &self.page
+        }
+    }
+
+    impl std::ops::DerefMut for TestPage {
+        fn deref_mut(&mut self) -> &mut Page {
+            &mut self.page
+        }
+    }
+
+    impl Drop for TestPage {
+        fn drop(&mut self) {
+            reset();
+        }
+    }
+
+    /// A page with the observer bindings installed and the script run.
+    ///
+    /// The returned [`TestPage`] clears the observer registry on drop, while
+    /// its context is still alive, so no parked handle outlives the GC heap.
+    fn page_at(script: &str) -> TestPage {
+        reset();
+        let mut page = Page::new(
+            "<html><body><div id='out'></div><div id='log'></div></body></html>",
+            "",
+            800.0,
+            600.0,
+        );
+        page.page_url = "https://example.test/".to_string();
+        page.eval_script(script);
+        TestPage { page }
+    }
+
+    /// An attribute on the `#out` element.
+    fn attribute(page: &Page, name: &str) -> Option<String> {
+        attribute_of(page, "out", name)
+    }
+
+    /// An attribute on any element, by id.
+    ///
+    /// Callbacks report through `setAttribute` so the test reads the result
+    /// straight from the arena; `get_attribute` is a pure read and does not
+    /// queue mutation records of its own.
+    fn attribute_of(page: &Page, id: &str, name: &str) -> Option<String> {
+        page.arena
+            .find_by_id(id)
+            .and_then(|node| page.arena.get_attribute(node, name))
+    }
+
+    #[test]
+    fn mutation_observer_fires_on_attribute_change() {
+        let mut page = page_at(
+            r#"
+            var out = document.getElementById('out');
+            var observer = new MutationObserver(function (records, observed) {
+                out.setAttribute('data-type', records[0].type);
+                out.setAttribute('data-name', records[0].attributeName);
+                out.setAttribute('data-same', String(observed === observer));
+            });
+            observer.observe(out, { attributes: true });
+            out.setAttribute('data-x', '1');
+        "#,
+        );
+        // The mutation is queued; the pump delivers it.
+        assert!(page.pump_observers(None));
+        assert_eq!(
+            attribute(&page, "data-type"),
+            Some("attributes".to_string())
+        );
+        assert_eq!(
+            attribute(&page, "data-name"),
+            Some("data-x".to_string())
+        );
+        // The second argument is the observer instance itself.
+        assert_eq!(attribute(&page, "data-same"), Some("true".to_string()));
+    }
+
+    #[test]
+    fn mutation_observer_respects_attribute_filter() {
+        let mut page = page_at(
+            r#"
+            var out = document.getElementById('out');
+            var log = document.getElementById('log');
+            var observer = new MutationObserver(function () {
+                log.setAttribute('data-fired', 'yes');
+            });
+            observer.observe(out, { attributes: true, attributeFilter: ['data-x'] });
+            out.setAttribute('data-y', '1');
+        "#,
+        );
+        // `data-y` is outside the filter: nothing is delivered.
+        page.pump_observers(None);
+        assert_eq!(attribute_of(&page, "log", "data-fired"), None);
+        page.eval_script("document.getElementById('out').setAttribute('data-x', '1')");
+        assert!(page.pump_observers(None));
+        assert_eq!(
+            attribute_of(&page, "log", "data-fired"),
+            Some("yes".to_string())
+        );
+    }
+
+    #[test]
+    fn mutation_observer_reports_child_list_changes() {
+        let mut page = page_at(
+            r#"
+            var out = document.getElementById('out');
+            var log = document.getElementById('log');
+            var observer = new MutationObserver(function (records) {
+                log.setAttribute('data-added', String(records[0].addedNodes.length));
+            });
+            observer.observe(out, { childList: true });
+            out.textContent = 'hello';
+        "#,
+        );
+        assert!(page.pump_observers(None));
+        // textContent replaces the child list; the added child is a text node,
+        // which the record reports as a node object.
+        assert_eq!(
+            attribute_of(&page, "log", "data-added"),
+            Some("1".to_string())
+        );
+    }
+
+    #[test]
+    fn intersection_observer_fires_on_first_pump() {
+        let mut page = page_at(
+            r#"
+            var out = document.getElementById('out');
+            var log = document.getElementById('log');
+            var observer = new IntersectionObserver(function (entries, observed) {
+                log.setAttribute('data-fired', 'yes');
+                log.setAttribute('data-len', String(entries.length));
+                log.setAttribute('data-same', String(observed === observer));
+            });
+            observer.observe(out);
+        "#,
+        );
+        // The first pump always delivers an entry for every observed target.
+        assert!(page.pump_observers(None));
+        assert_eq!(
+            attribute_of(&page, "log", "data-fired"),
+            Some("yes".to_string())
+        );
+        assert_eq!(attribute_of(&page, "log", "data-len"), Some("1".to_string()));
+        assert_eq!(
+            attribute_of(&page, "log", "data-same"),
+            Some("true".to_string())
+        );
+    }
+
+    #[test]
+    fn resize_observer_fires_on_first_pump() {
+        let mut page = page_at(
+            r#"
+            var out = document.getElementById('out');
+            var log = document.getElementById('log');
+            var observer = new ResizeObserver(function (entries, observed) {
+                log.setAttribute('data-fired', 'yes');
+                log.setAttribute('data-len', String(entries.length));
+                log.setAttribute('data-same', String(observed === observer));
+                log.setAttribute('data-taken', String(observer.takeRecords().length));
+            });
+            observer.observe(out);
+        "#,
+        );
+        assert!(page.pump_observers(None));
+        assert_eq!(
+            attribute_of(&page, "log", "data-fired"),
+            Some("yes".to_string())
+        );
+        assert_eq!(attribute_of(&page, "log", "data-len"), Some("1".to_string()));
+        assert_eq!(
+            attribute_of(&page, "log", "data-same"),
+            Some("true".to_string())
+        );
+        // Measurement observers queue no records: takeRecords is always empty.
+        assert_eq!(attribute_of(&page, "log", "data-taken"), Some("0".to_string()));
+    }
+
+    #[test]
+    fn take_records_drains_the_queue() {
+        let mut page = page_at(
+            r#"
+            var out = document.getElementById('out');
+            var log = document.getElementById('log');
+            var observer = new MutationObserver(function () {
+                log.setAttribute('data-fired', 'yes');
+            });
+            observer.observe(out, { attributes: true });
+            out.setAttribute('data-x', '1');
+            log.setAttribute('data-taken', String(observer.takeRecords().length));
+        "#,
+        );
+        assert_eq!(
+            attribute_of(&page, "log", "data-taken"),
+            Some("1".to_string())
+        );
+        // The record was claimed by takeRecords: the pump has nothing left.
+        // (The `data-taken` write itself targets `#log`, which nothing
+        // observes, so it can never be delivered.)
+        assert!(!page.pump_observers(None));
+        assert_eq!(attribute_of(&page, "log", "data-fired"), None);
+    }
+
+    #[test]
+    fn disconnect_stops_delivery_and_empties_take_records() {
+        let mut page = page_at(
+            r#"
+            var out = document.getElementById('out');
+            var log = document.getElementById('log');
+            var observer = new MutationObserver(function () {
+                log.setAttribute('data-fired', 'yes');
+            });
+            observer.observe(out, { attributes: true });
+            out.setAttribute('data-x', '1');
+            observer.disconnect();
+            log.setAttribute('data-taken', String(observer.takeRecords().length));
+        "#,
+        );
+        // The observation is gone: the queued record is never delivered.
+        assert!(!page.pump_observers(None));
+        assert_eq!(attribute_of(&page, "log", "data-fired"), None);
+        // After disconnect the instance has no observations to report.
+        assert_eq!(
+            attribute_of(&page, "log", "data-taken"),
+            Some("0".to_string())
+        );
+    }
+
+    #[test]
+    fn two_observers_share_each_record_once() {
+        let mut page = page_at(
+            r#"
+            var out = document.getElementById('out');
+            var log = document.getElementById('log');
+            var first = new MutationObserver(function (records) {
+                log.setAttribute('data-claim', 'first:' + records.length);
+            });
+            var second = new MutationObserver(function (records) {
+                log.setAttribute('data-claim', 'second:' + records.length);
+            });
+            first.observe(out, { attributes: true });
+            second.observe(out, { attributes: true, attributeFilter: ['data-x'] });
+            out.setAttribute('data-x', '1');
+        "#,
+        );
+        assert!(page.pump_observers(None));
+        // Exactly one observer claims the record; the other sees nothing and
+        // its callback does not run. Which one claims depends on the registry
+        // order, so either answer is fine — but only one.
+        let claim = attribute_of(&page, "log", "data-claim");
+        assert!(
+            claim == Some("first:1".to_string()) || claim == Some("second:1".to_string()),
+            "expected exactly one claim of the record, got {claim:?}"
+        );
+    }
+
+    #[test]
+    fn observer_constructor_needs_a_callback() {
+        let page = page_at(
+            r#"
+            var log = document.getElementById('log');
+            try {
+                new MutationObserver('not a function');
+                log.setAttribute('data-err', 'none');
+            } catch (e) {
+                log.setAttribute('data-err', String(e));
+            }
+        "#,
+        );
+        assert_eq!(
+            attribute_of(&page, "log", "data-err"),
+            Some("observer constructor needs a callback function".to_string())
+        );
+    }
+
+    #[test]
+    fn reset_clears_observations() {
+        let mut page = page_at(
+            r#"
+            var out = document.getElementById('out');
+            var log = document.getElementById('log');
+            var observer = new MutationObserver(function () {
+                log.setAttribute('data-fired', 'yes');
+            });
+            observer.observe(out, { attributes: true });
+        "#,
+        );
+        reset();
+        page.eval_script("document.getElementById('out').setAttribute('data-x', '1')");
+        assert!(!page.pump_observers(None));
+        assert_eq!(attribute_of(&page, "log", "data-fired"), None);
+    }
+}

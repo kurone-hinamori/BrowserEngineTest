@@ -398,17 +398,33 @@ impl DomArena {
         };
         let new_text_id = self.alloc(text_node);
         let mut nodes = self.nodes.borrow_mut();
+        let mut removed: Vec<u32> = Vec::new();
         if let Some(node) = nodes.get_mut(node_id as usize) {
+            removed = node.children.iter().map(|c| c.0).collect();
             node.children.clear();
             node.children.push(new_text_id);
+        }
+        drop(nodes);
+        if crate::js::observers::any_registered() {
+            crate::js::observers::note_children_changed(node_id, vec![new_text_id.0], removed);
         }
     }
 
     /// Set an attribute on a node.
     pub fn set_attribute(&self, node_id: u32, name: &str, val: &str) {
+        let old_value = {
+            let nodes = self.nodes.borrow();
+            nodes
+                .get(node_id as usize)
+                .and_then(|n| n.get_attr(name).map(|s| s.to_string()))
+        };
         let mut nodes = self.nodes.borrow_mut();
         if let Some(node) = nodes.get_mut(node_id as usize) {
             node.set_attribute(name, val);
+        }
+        drop(nodes);
+        if crate::js::observers::any_registered() {
+            crate::js::observers::note_attribute_changed(node_id, name, old_value);
         }
     }
 
@@ -418,9 +434,19 @@ impl DomArena {
     /// such as `selected` or `checked`, presence alone is what counts, so
     /// `selected=""` is still selected.
     pub fn remove_attribute(&self, node_id: u32, name: &str) {
+        let old_value = {
+            let nodes = self.nodes.borrow();
+            nodes
+                .get(node_id as usize)
+                .and_then(|n| n.get_attr(name).map(|s| s.to_string()))
+        };
         let mut nodes = self.nodes.borrow_mut();
         if let Some(node) = nodes.get_mut(node_id as usize) {
             node.attrs.remove(&LocalName::from(name));
+        }
+        drop(nodes);
+        if crate::js::observers::any_registered() {
+            crate::js::observers::note_attribute_changed(node_id, name, old_value);
         }
     }
 

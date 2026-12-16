@@ -1884,6 +1884,7 @@ impl ArutoApp {
         crate::js::timers::reset();
         crate::js::xhr::reset();
         crate::js::fetch::reset();
+        crate::js::observers::reset();
         crate::js::websocket::reset();
         crate::js::dom::set_page_url("");
 
@@ -2386,6 +2387,11 @@ impl ArutoApp {
                 crate::js::timers::set_generation(timers_generation);
                 crate::js::xhr::set_generation(requests_generation);
                 crate::js::fetch::set_generation(fetches_generation);
+                let observers_generation = crate::js::observers::advance_generation();
+                let built = Self::load_framed_document(&url, width, height).await;
+                crate::js::timers::set_generation(timers_generation);
+                crate::js::xhr::set_generation(requests_generation);
+                crate::js::observers::set_generation(observers_generation);
                 let Some(mut framed) = built else {
                     continue;
                 };
@@ -2725,6 +2731,7 @@ impl ArutoApp {
         crate::js::timers::reset();
         crate::js::xhr::reset();
         crate::js::fetch::reset();
+        crate::js::observers::reset();
         crate::js::websocket::reset();
         crate::js::dom::set_page_url("");
 
@@ -3482,6 +3489,7 @@ impl ArutoApp {
         crate::js::timers::reset();
         crate::js::xhr::reset();
         crate::js::fetch::reset();
+        crate::js::observers::reset();
         crate::js::websocket::reset();
         crate::js::dom::set_page_url("");
         let id = self.tab_manager.create_tab();
@@ -3508,6 +3516,7 @@ impl ArutoApp {
             crate::js::timers::reset();
             crate::js::xhr::reset();
             crate::js::fetch::reset();
+            crate::js::observers::reset();
             crate::js::websocket::reset();
             crate::js::dom::set_page_url("");
         }
@@ -4267,6 +4276,15 @@ impl ArutoApp {
             changed = true;
         }
         changed
+    /// Deliver observer callbacks whose records or measured states are
+    /// waiting — the frame-clock peer of [`Self::pump_timers`] and
+    /// [`Self::pump_xhrs`].
+    fn pump_observers(&mut self) -> bool {
+        let scroll = self.tab_manager.get_active_tab_scroll();
+        match self.tab_manager.get_active_tab_page_mut() {
+            Some(page) => page.pump_observers(scroll),
+            None => false,
+        }
     }
 
     /// The layout-space point a window position falls on in the page.
@@ -4995,6 +5013,7 @@ impl ApplicationHandler for ArutoApp {
                                         crate::js::timers::reset();
                                         crate::js::xhr::reset();
                                         crate::js::fetch::reset();
+                                        crate::js::observers::reset();
                                         crate::js::websocket::reset();
                                         crate::js::dom::set_page_url("");
                                     }
@@ -5589,6 +5608,7 @@ impl ApplicationHandler for ArutoApp {
                 }
 
                 if self.pump_fetches() {
+                if self.pump_observers() {
                     self.recompose();
                 }
 
@@ -5658,6 +5678,7 @@ impl ApplicationHandler for ArutoApp {
                                         crate::js::timers::reset();
                                         crate::js::xhr::reset();
                                         crate::js::fetch::reset();
+                                        crate::js::observers::reset();
                                         crate::js::websocket::reset();
                                         crate::js::dom::set_page_url("");
                                     }
