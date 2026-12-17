@@ -100,10 +100,13 @@ struct Observation {
     /// (and never delivers) observations from an earlier generation.
     generation: u64,
     /// The registration stamp the observation was made under: the value of
-    /// `REGISTRATION` when it was created. `disconnect()` bumps the counter,
-    /// so a pump that claimed records before a callback disconnected and
-    /// re-observed sees a mismatch and drops the pre-disconnect records
-    /// instead of delivering them to the fresh registration.
+    /// its observer's generation (kept in [`PARKED`]) when it was created.
+    /// The observer's own `disconnect()` bumps that generation, so a pump
+    /// that claimed records before a callback disconnected and re-observed
+    /// sees a mismatch and drops the pre-disconnect records instead of
+    /// delivering them to the fresh registration. A `disconnect()` on
+    /// *another* observer bumps only that observer's generation, leaving
+    /// this stamp — and any delivery pending on it — intact.
     registration: u64,
     // --- MutationObserver options ---
     /// Watch the target's child list.
@@ -147,6 +150,7 @@ impl Observation {
         observer_id: ObserverId,
         node_id: u32,
         generation: u64,
+        registration: u64,
         callback: JsObject,
         observer_obj: JsObject,
     ) -> Self {
@@ -155,7 +159,7 @@ impl Observation {
             observer_id,
             node_id,
             generation,
-            registration: current_registration(),
+            registration,
             child_list: false,
             attributes: false,
             attribute_old_value: false,
@@ -263,6 +267,14 @@ struct Parked {
     /// the first `observe()`; per-`observe()` options override them. Empty
     /// for the other kinds and for a constructor without usable options.
     thresholds: Vec<f64>,
+    /// The registration generation this observer is on: its own counter,
+    /// bumped by this observer's `disconnect()` alone. Every `observe()`
+    /// stamps the generation it runs under, so a pump that claimed records
+    /// before a callback disconnected and re-observed sees a mismatch and
+    /// drops the pre-disconnect records — while a `disconnect()` on
+    /// *another* observer leaves this generation (and any delivery pending
+    /// on it) untouched.
+    registration: std::cell::Cell<u64>,
 }
 
 thread_local! {
@@ -283,12 +295,6 @@ thread_local! {
     static NEXT_OBSERVER_ID: std::cell::Cell<u32> = const { std::cell::Cell::new(1) };
     /// The document generation observations belong to.
     static GENERATION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    /// The registration generation: bumped on every `disconnect()` and on
-    /// [`reset`]. Each observation stamps the value it was registered under,
-    /// so a pump that claimed records before a callback called `disconnect()`
-    /// can tell that a later `observe()` on the same observer instance is a
-    /// fresh registration and must not receive the pre-disconnect records.
-    static REGISTRATION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// The generation observations registered under belong to.
@@ -320,8 +326,10 @@ pub fn set_generation(generation: u64) {
 ///
 /// Called when a page is replaced or torn down, alongside the timer and XHR
 /// resets. The generation is bumped so records queued under the old document
-/// are dropped even if they outlive the reset, and the registration counter
-/// with it, so nothing registered before the reset matches a later delivery.
+/// are dropped even if they outlive the reset. The parked observers — and
+/// with them every registration generation — are cleared too, and the
+/// observation table is empty, so nothing registered before the reset can
+/// match a later delivery.
 pub fn reset() {
     OBSERVATIONS.with(|observations| observations.borrow_mut().clear());
     PARKED.with(|parked| parked.borrow_mut().clear());
@@ -329,23 +337,20 @@ pub fn reset() {
     GENERATION.with(|generation| {
         generation.set(generation.get().wrapping_add(1));
     });
-    bump_registration();
 }
 
-/// The registration stamp a new observation belongs to.
-fn current_registration() -> u64 {
-    REGISTRATION.with(|registration| registration.get())
-}
-
-/// Start a new registration generation, invalidating every observation
-/// registered before it.
+/// Start a fresh registration generation for one observer, invalidating
+/// every observation it registered before the call.
 ///
-/// Called by `disconnect()` and [`reset`]: a pump that claimed records under
-/// an older stamp drops them even if the same observer instance re-registers
-/// before the pump's callbacks run.
-fn bump_registration() {
-    REGISTRATION.with(|registration| {
-        registration.set(registration.get().wrapping_add(1));
+/// Called by `disconnect()`: a pump that claimed records under an older
+/// stamp drops them even if the same observer instance re-registers before
+/// the pump's callbacks run. Only this observer's generation moves, so
+/// other observers' pending deliveries are unaffected.
+fn bump_registration(id: ObserverId) {
+    PARKED.with(|parked| {
+        if let Some(entry) = parked.borrow_mut().get_mut(&id) {
+            entry.registration.set(entry.registration.get().wrapping_add(1));
+        }
     });
 }
 
@@ -593,14 +598,17 @@ pub fn pump(
     // merged record array.
     for (callback, observer_obj, array, observer_id, registration) in deliveries {
         // A callback earlier in this same pump may have called
-        // `disconnect()` (or the observer's document was replaced), which
-        // removes its observations from OBSERVATIONS. The spec delivers
-        // nothing to a disconnected observer, so skip it: its records were
-        // already dropped with the taken queues above. The stamp check goes
-        // one step further: a callback that disconnected *and* re-observed
-        // the same instance leaves fresh observations behind, but those
-        // carry a newer registration stamp, so the records claimed before
-        // the disconnect are not the new registration's to receive.
+        // `disconnect()` on *this* observer (or its document was replaced),
+        // which removes its observations from OBSERVATIONS. The spec
+        // delivers nothing to a disconnected observer, so skip it: its
+        // records were already dropped with the taken queues above. The
+        // stamp check goes one step further: a callback that disconnected
+        // *and* re-observed the same instance leaves fresh observations
+        // behind, but those carry the observer's newer registration
+        // generation, so the records claimed before the disconnect are not
+        // the new registration's to receive. The generation belongs to this
+        // observer alone, so a `disconnect()` on a different observer leaves
+        // this delivery's stamp — and the delivery — untouched.
         let still_connected = OBSERVATIONS.with(|observations| {
             observations
                 .borrow()
@@ -1129,8 +1137,19 @@ fn observe_node(
     let callback = parked.callback;
     let observer_obj = parked.observer_obj;
 
-    let mut observation =
-        Observation::new(kind, observer_id, node_id, current_generation(), callback, observer_obj);
+    let mut observation = Observation::new(
+        kind,
+        observer_id,
+        node_id,
+        current_generation(),
+        // The observer's own registration generation: a re-`observe()` that
+        // replaces an earlier observation keeps the generation, so a delivery
+        // a pump already claimed for this observer still matches; only this
+        // observer's `disconnect()` moves it on.
+        parked.registration.get(),
+        callback,
+        observer_obj,
+    );
     // Thresholds the IntersectionObserver constructor was given apply here,
     // as the default an `observe()` without its own `threshold` option keeps;
     // `apply_options` below overrides them when the call carries one.
@@ -1627,6 +1646,7 @@ fn store_callback(
                 observer_obj,
                 kind,
                 thresholds,
+                registration: std::cell::Cell::new(0),
             },
         );
     });
@@ -1690,12 +1710,13 @@ fn disconnect_method(this: &JsValue, _args: &[JsValue], context: &mut Context) -
     QUEUES.with(|queues| {
         queues.borrow_mut().remove(&id);
     });
-    // Bump the registration stamp: records a pump claimed *before* this call
-    // carry the old stamp, and a callback that disconnected and then
-    // re-observed the same instance must not receive them (its fresh
-    // observations stamp with the new value, so the pump's stamp check
-    // drops the stale records).
-    bump_registration();
+    // Bump this observer's registration generation: records a pump claimed
+    // *before* this call carry the old stamp, and a callback that
+    // disconnected and then re-observed the same instance must not receive
+    // them (its fresh observations stamp with the new value, so the pump's
+    // stamp check drops the stale records). Other observers keep their own
+    // generations, so deliveries they already claimed survive this call.
+    bump_registration(id);
     Ok(JsValue::undefined())
 }
 
@@ -3050,6 +3071,48 @@ mod tests {
         assert_eq!(
             attribute_of(&page, "log", "data-second"),
             Some("called".to_string())
+        );
+    }
+
+    /// An earlier callback's `disconnect()` on *another* observer must not
+    /// disturb a later observer that only re-observes: the registration
+    /// generation is per observer, so the re-observed observer keeps its own
+    /// stamp and still receives the batch claimed before the callbacks ran.
+    #[test]
+    fn a_reobserve_without_disconnect_survives_another_observers_disconnect() {
+        let mut page = page_at(
+            r#"
+            var out = document.getElementById('out');
+            var log = document.getElementById('log');
+            var second;
+            var first = new MutationObserver(function (records) {
+                log.setAttribute('data-first', 'called ' + records.length);
+                first.disconnect();
+                // Re-observe without disconnecting: `second` stays connected,
+                // so its delivery in this pump must survive `first`'s
+                // disconnect above.
+                second.observe(out, { attributes: true });
+            });
+            second = new MutationObserver(function (records) {
+                log.setAttribute('data-second', 'called ' + records.length);
+            });
+            first.observe(out, { attributes: true });
+            second.observe(out, { attributes: true });
+            out.setAttribute('data-x', '1');
+            "#,
+        );
+        assert!(page.pump_observers(None));
+        assert_eq!(
+            attribute_of(&page, "log", "data-first"),
+            Some("called 1".to_string())
+        );
+        // `second` never disconnected and only re-observed the same target
+        // inside `first`'s callback: the replacement observation keeps
+        // `second`'s own registration generation, so the record claimed
+        // before the callbacks ran is still its to receive.
+        assert_eq!(
+            attribute_of(&page, "log", "data-second"),
+            Some("called 1".to_string())
         );
     }
 }
