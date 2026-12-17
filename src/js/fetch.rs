@@ -863,8 +863,14 @@ async fn fetch_with_scopes(request: PendingFetch) -> FetchResult {
         let client = crate::network::jarless_client_for(&url);
         let mut builder = client.request(method.clone(), &url).timeout(REQUEST_TIMEOUT);
         // A cross-origin request names the page's origin, as a browser's
-        // does. An opaque origin (a `null` page) sends nothing.
-        if !same_origin(&request.page_url, &url) {
+        // does. An opaque origin (a `null` page) sends nothing. A tainted
+        // hop sends `Origin: null` whatever its URL: the spec treats a
+        // tainted request's origin as opaque from the taint on, so a hop
+        // that came back to the page's own origin still names nothing the
+        // page could be read as.
+        if tainted {
+            builder = builder.header(reqwest::header::ORIGIN, "null");
+        } else if !same_origin(&request.page_url, &url) {
             if let Some(origin) = Origin::parse(&request.page_url) {
                 builder = builder.header(reqwest::header::ORIGIN, origin.serialize());
             }
@@ -893,9 +899,9 @@ async fn fetch_with_scopes(request: PendingFetch) -> FetchResult {
                 // The share check runs on every answer, the redirect hops
                 // included: a hop's answer is as unshared as a final one.
                 // `no-cors` skips the check — the request goes out
-                // whatever the answer's origin says. Its cross-origin
-                // answer comes back opaque (below), a same-origin one is
-                // readable either way.
+                // whatever the answer's origin says; below, its answer
+                // comes back opaque when it is cross-origin or the request
+                // is tainted, readable when it is neither.
                 let allow_origin = response
                     .headers()
                     .get("access-control-allow-origin")
@@ -904,6 +910,7 @@ async fn fetch_with_scopes(request: PendingFetch) -> FetchResult {
                 if hop_allowed(
                     mode,
                     hop_anonymous,
+                    tainted,
                     &request.page_url,
                     &url,
                     allow_origin.as_deref(),
@@ -975,17 +982,23 @@ async fn fetch_with_scopes(request: PendingFetch) -> FetchResult {
         }
     };
 
-    let status = response.status().as_u16();
-    let headers = response.headers();
-
     // The share check ran on this answer inside the hop loop, like every
-    // other hop's. What is left is the shape the page sees: a cross-origin
-    // `no-cors` answer comes back **opaque**, as a browser's does — status
-    // 0, no headers, no body. A same-origin `no-cors` answer is an ordinary
-    // readable response: the mode only hides answers from other origins.
-    if mode == FetchMode::NoCors && !same_origin(&request.page_url, &url) {
+    // other hop's. What is left is the shape the page sees: a `no-cors`
+    // answer comes back **opaque**, as a browser's does — status 0, no
+    // headers, no body — when it is from another origin than the page's,
+    // or when the request was tainted on its way here: a chain that left
+    // the page's origin and came back (A → B → A) ends on a same-origin
+    // URL, but the request passed through another origin, and the mode
+    // hides what it learned there. An untainted same-origin `no-cors`
+    // answer is an ordinary readable response.
+    if mode == FetchMode::NoCors && (tainted || !same_origin(&request.page_url, &url)) {
         return opaque_result(id, generation);
     }
+
+    // The status and headers are read only once the answer is known to be
+    // readable: an opaque result never looks at the response at all.
+    let status = response.status().as_u16();
+    let headers = response.headers();
 
     // The Response's headers hide `Set-Cookie` the way XHR's do: a page
     // reads its own cookies through the jar.
@@ -1050,9 +1063,18 @@ async fn fetch_with_scopes(request: PendingFetch) -> FetchResult {
 /// origin says. A cross-origin answer comes back opaque ([`opaque_result`]);
 /// a same-origin one is an ordinary readable response, so the check would
 /// have nothing to refuse either way.
+///
+/// A **tainted** hop is the exception to the same-origin shortcut: only the
+/// `*` rule can pass its answer, even when the hop came back to the page's
+/// own origin. The taint means the request passed through another origin on
+/// its way here, and the spec's "serialize a request origin" then returns
+/// the string `null` rather than the page's origin, so an answer naming the
+/// page's origin exactly can never match. A same-origin answer with no
+/// `Access-Control-Allow-Origin` at all is not shared with it either.
 fn hop_allowed(
     mode: FetchMode,
     hop_anonymous: bool,
+    tainted: bool,
     page_url: &str,
     url: &str,
     allow_origin: Option<&str>,
@@ -1061,7 +1083,17 @@ fn hop_allowed(
         FetchMode::NoCors => true,
         FetchMode::SameOrigin => same_origin(page_url, url),
         FetchMode::Cors => {
-            if hop_anonymous {
+            if tainted {
+                // The spec's "serialize a request origin" returns the
+                // string `null` once a redirect tainted the request, and
+                // the CORS check compares that serialized origin against
+                // the answer's `Access-Control-Allow-Origin`: an answer
+                // naming the page's origin exactly can never match, so
+                // only the `*` rule can pass (the spec allows `*` for a
+                // request that carries no credentials, and a tainted hop
+                // always goes out anonymously).
+                allow_origin.map(str::trim) == Some("*")
+            } else if hop_anonymous {
                 cors_allows_anonymous(page_url, url, allow_origin)
             } else {
                 cors_allows(page_url, url, allow_origin)
@@ -1086,11 +1118,13 @@ fn save_hop_cookies(response: &reqwest::Response, url: &str, anonymous: bool) {
     crate::network::save_cookie_header(response, url);
 }
 
-/// The opaque answer a cross-origin `no-cors` fetch resolves with: status
-/// 0, no headers, no body, no URL — what a browser hands the page for an
-/// answer it did not agree to share. `ok` is false, as it is in a browser:
-/// an opaque answer's status is 0, and only 2xx counts as ok. The request
-/// did go out; the page learns nothing from it beyond that it happened.
+/// The opaque answer a `no-cors` fetch that is cross-origin — or that a
+/// tainted redirect chain brought back to the page's own origin — resolves
+/// with: status 0, no headers, no body, no URL — what a browser hands the
+/// page for an answer it did not agree to share. `ok` is false, as it is in
+/// a browser: an opaque answer's status is 0, and only 2xx counts as ok.
+/// The request did go out; the page learns nothing from it beyond that it
+/// happened.
 fn opaque_result(id: FetchId, generation: u64) -> FetchResult {
     FetchResult {
         id,
@@ -1604,6 +1638,62 @@ mod tests {
         socket.write_all(response.as_bytes()).await.expect("write");
         socket.flush().await.expect("flush");
         String::from_utf8_lossy(&request).into_owned()
+    }
+
+    /// Two requests served in turn on one listener: the first answered
+    /// with a `302` to `location`, the second with a plain 200 and no
+    /// `Access-Control-Allow-Origin`. Both request texts come back, so a
+    /// chain that visits the same origin twice can ask what each visit
+    /// carried. The first socket is dropped before the second connection
+    /// is accepted, so the client cannot ride it back.
+    async fn serve_redirect_then_plain(
+        listener: tokio::net::TcpListener,
+        location: String,
+    ) -> (String, String) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (mut socket, _) = listener.accept().await.expect("accept");
+        let mut request = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            let n = socket.read(&mut chunk).await.expect("read");
+            if n == 0 {
+                break;
+            }
+            request.extend_from_slice(&chunk[..n]);
+            if request.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        let response = format!(
+            "HTTP/1.1 302 Found\r\nlocation: {location}\r\ncontent-length: 0\r\n\r\n"
+        );
+        socket.write_all(response.as_bytes()).await.expect("write");
+        socket.flush().await.expect("flush");
+        drop(socket);
+        let first_request = String::from_utf8_lossy(&request).into_owned();
+
+        let (mut socket, _) = listener.accept().await.expect("accept");
+        let mut request = Vec::new();
+        loop {
+            let n = socket.read(&mut chunk).await.expect("read");
+            if n == 0 {
+                break;
+            }
+            request.extend_from_slice(&chunk[..n]);
+            if request.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        let body = b"the answer";
+        let response = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\n\r\n",
+            body.len()
+        );
+        socket.write_all(response.as_bytes()).await.expect("write");
+        socket.write_all(body).await.expect("write");
+        socket.flush().await.expect("flush");
+        (first_request, String::from_utf8_lossy(&request).into_owned())
     }
 
     #[tokio::test]
@@ -2828,6 +2918,356 @@ access-control-allow-origin: *\r\ncontent-length: 10\r\n\r\nthe answer";
         assert!(
             !third_request.to_ascii_lowercase().contains("d_taint_stops"),
             "a tainted chain stays anonymous once it has left the origin"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_tainted_chain_back_home_names_no_origin_and_needs_a_wildcard_share() {
+        let home = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let home_addr = home.local_addr().expect("local address");
+        let away = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let away_addr = away.local_addr().expect("local address");
+
+        // The page is on the home origin and the chain leaves and comes
+        // back: home → away → home. The first hop is same-origin and
+        // untainted, so the jar rides it. The away hop is named exactly
+        // by the page's origin and readable; the redirect it answers with
+        // is what taints the request. The last hop is back on the page's
+        // own origin, but the request is tainted from here on: it goes
+        // out without the jar, names `Origin: null`, and its answer may
+        // only pass the `*` rule — one with no `Access-Control-Allow-
+        // Origin` at all is refused even though the URL is same-origin.
+        let home_server = tokio::spawn(serve_redirect_then_plain(
+            home,
+            format!("http://{away_addr}/"),
+        ));
+        let away_server = tokio::spawn(serve_redirect(
+            away,
+            format!("http://{home_addr}/back"),
+            format!("access-control-allow-origin: http://{home_addr}\r\n"),
+        ));
+
+        let target = reqwest::Url::parse(&format!("http://{home_addr}/")).expect("a valid URL");
+        crate::network::cookie_jar().add_cookie_str("d_tainted_include=yes; Path=/", &target);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        perform(
+            PendingFetch {
+                id: 1,
+                generation: current_generation(),
+                page_url: format!("http://{home_addr}/"),
+                csp: None,
+                method: "GET".to_string(),
+                url: format!("http://{home_addr}/start"),
+                headers: vec![],
+                body: None,
+                credentials: Credentials::Include,
+                mode: FetchMode::default(),
+            },
+            tx,
+        )
+        .await;
+        let result = rx.try_recv().expect("a result");
+        assert!(!result.ok);
+        assert_eq!(result.status, 0);
+        let error = result.error.expect("a rejection reason");
+        assert!(
+            error.contains("was not shared with this origin"),
+            "a tainted hop's answer must pass the `*` rule only, got: {error}"
+        );
+
+        let (first_request, last_request) = home_server.await.expect("server");
+        assert!(
+            first_request.to_ascii_lowercase().contains("d_tainted_include"),
+            "the first hop is same-origin and untainted: the jar rides it"
+        );
+        assert!(
+            !first_request.to_ascii_lowercase().contains("origin:"),
+            "an untainted same-origin hop names no Origin header"
+        );
+        assert!(
+            last_request.to_ascii_lowercase().contains("origin: null"),
+            "a tainted hop names `Origin: null`, got: {last_request}"
+        );
+        assert!(
+            !last_request.to_ascii_lowercase().contains("d_tainted_include"),
+            "a tainted hop goes out without the jar"
+        );
+        let away_request = away_server.await.expect("server");
+        assert!(
+            away_request
+                .to_ascii_lowercase()
+                .contains(&format!("origin: http://{home_addr}")),
+            "the untainted cross-origin hop names the page's origin, got: {away_request}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_untainted_hop_names_the_page_origin_and_a_tainted_one_names_null() {
+        let page_host = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let page_host_addr = page_host.local_addr().expect("local address");
+        let second = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let second_addr = second.local_addr().expect("local address");
+        let third = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let third_addr = third.local_addr().expect("local address");
+
+        // The page is on the first origin and the chain runs A → B → C.
+        // The first hop is same-origin and names no Origin header. The
+        // second hop is cross-origin but untainted, so it names the
+        // page's origin and must be named exactly back. The redirect to
+        // the third origin taints the request, so the third hop names
+        // `Origin: null` — the page's origin is no longer what the
+        // request stands for — and its answer may only pass the `*`
+        // rule.
+        let first_server = tokio::spawn(serve_redirect(
+            page_host,
+            format!("http://{second_addr}/"),
+            "".to_string(),
+        ));
+        let second_server = tokio::spawn(serve_redirect(
+            second,
+            format!("http://{third_addr}/"),
+            format!("access-control-allow-origin: http://{page_host_addr}\r\n"),
+        ));
+        let third_server = tokio::spawn(serve_once(
+            third,
+            "access-control-allow-origin: *\r\n",
+        ));
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        perform(
+            PendingFetch {
+                id: 1,
+                generation: current_generation(),
+                page_url: format!("http://{page_host_addr}/"),
+                csp: None,
+                method: "GET".to_string(),
+                url: format!("http://{page_host_addr}/start"),
+                headers: vec![],
+                body: None,
+                credentials: Credentials::Include,
+                mode: FetchMode::default(),
+            },
+            tx,
+        )
+        .await;
+        let result = rx.try_recv().expect("a result");
+        assert!(
+            result.ok,
+            "the tainted final hop reads its `*` answer: {:?}",
+            result.error
+        );
+        assert_eq!(result.status, 200);
+
+        let first_request = first_server.await.expect("server");
+        assert!(
+            !first_request.to_ascii_lowercase().contains("origin:"),
+            "the same-origin first hop names no Origin header"
+        );
+        let second_request = second_server.await.expect("server");
+        let second_lower = second_request.to_ascii_lowercase();
+        assert!(
+            second_lower.contains(&format!("origin: http://{page_host_addr}")),
+            "the untainted cross-origin hop names the page's origin, got: {second_request}"
+        );
+        assert!(
+            !second_lower.contains("origin: null"),
+            "the untainted hop must not name `null`"
+        );
+        let third_request = third_server.await.expect("server");
+        let third_lower = third_request.to_ascii_lowercase();
+        assert!(
+            third_lower.contains("origin: null"),
+            "the tainted hop names `Origin: null`, got: {third_request}"
+        );
+        assert!(
+            !third_lower.contains("origin: http"),
+            "the tainted hop must not name the page's origin"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_no_cors_chain_that_returns_home_stays_opaque() {
+        let home = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let home_addr = home.local_addr().expect("local address");
+        let away = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let away_addr = away.local_addr().expect("local address");
+
+        // The page is on the home origin and a `no-cors` chain leaves and
+        // comes back, home → away → home. The final URL is the page's own
+        // origin again, but the request passed through another origin, so
+        // the answer comes back opaque — status 0, no headers, no body —
+        // even though `no-cors` skips the share check at every hop.
+        let home_server = tokio::spawn(serve_redirect_then_plain(
+            home,
+            format!("http://{away_addr}/"),
+        ));
+        let away_server = tokio::spawn(serve_redirect(
+            away,
+            format!("http://{home_addr}/back"),
+            "".to_string(),
+        ));
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        perform(
+            PendingFetch {
+                id: 1,
+                generation: current_generation(),
+                page_url: format!("http://{home_addr}/"),
+                csp: None,
+                method: "GET".to_string(),
+                url: format!("http://{home_addr}/start"),
+                headers: vec![],
+                body: None,
+                credentials: Credentials::default(),
+                mode: FetchMode::NoCors,
+            },
+            tx,
+        )
+        .await;
+        let result = rx.try_recv().expect("a result");
+        assert!(!result.ok, "an opaque answer is not ok");
+        assert_eq!(result.status, 0);
+        assert!(
+            result.error.is_none(),
+            "an opaque answer is not a rejection"
+        );
+        assert!(result.headers.is_empty(), "an opaque answer has no headers");
+        assert!(result.text.is_empty(), "an opaque answer has no body");
+        assert!(result.url.is_empty(), "an opaque answer has no URL");
+
+        // The chain really did visit the home origin a second time: the
+        // opacity is a property of the answer's shape, not of a chain
+        // that stopped early.
+        let (_first_request, last_request) = home_server.await.expect("server");
+        assert!(
+            last_request.to_ascii_lowercase().contains("get /back"),
+            "the chain must have come back home, got: {last_request}"
+        );
+        let _away_request = away_server.await.expect("server");
+    }
+
+    #[tokio::test]
+    async fn an_include_answer_refused_by_cors_lands_no_cookie() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("local address");
+        let server = tokio::spawn(serve_once(
+            listener,
+            "set-cookie: d_include_refused=1; Path=/\r\n",
+        ));
+
+        // `include` carries the jar on a cross-origin hop, so the
+        // answer's `Set-Cookie` would have somewhere to land — except
+        // the CORS gate refuses the answer (no `Access-Control-Allow-
+        // Origin` at all), and a refused answer changes nothing, jar
+        // included. The existing refused-answer test runs under the
+        // default `same-origin` credentials, where the hop goes out
+        // anonymously anyway; this one is the gate doing the work.
+        let target = reqwest::Url::parse(&format!("http://{addr}/")).expect("a valid URL");
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        perform(
+            PendingFetch {
+                id: 1,
+                generation: current_generation(),
+                page_url: "http://example.test/".to_string(),
+                csp: None,
+                method: "GET".to_string(),
+                url: format!("http://{addr}/"),
+                headers: vec![],
+                body: None,
+                credentials: Credentials::Include,
+                mode: FetchMode::default(),
+            },
+            tx,
+        )
+        .await;
+        let result = rx.try_recv().expect("a result");
+        assert!(!result.ok);
+        assert_eq!(result.status, 0);
+        let error = result.error.expect("a rejection reason");
+        assert!(
+            error.contains("was not shared with this origin"),
+            "an unnamed, `*`-less answer is refused, got: {error}"
+        );
+
+        let request = server.await.expect("server");
+        assert!(
+            request.to_ascii_lowercase().contains("get /"),
+            "the refused request must still have gone out"
+        );
+        assert!(
+            !crate::network::cookie_jar()
+                .document_cookie(&target)
+                .contains("d_include_refused"),
+            "a CORS-refused answer's Set-Cookie must not reach the jar"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_same_origin_no_cors_answer_is_ordinary_and_readable() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("local address");
+        let server = tokio::spawn(serve_once(listener, ""));
+
+        // `no-cors` hides cross-origin answers, not same-origin ones: an
+        // untainted same-origin `no-cors` fetch is an ordinary readable
+        // response — status, headers and body all there.
+        let (tx, rx) = std::sync::mpsc::channel();
+        perform(
+            PendingFetch {
+                id: 1,
+                generation: current_generation(),
+                page_url: format!("http://{addr}/"),
+                csp: None,
+                method: "GET".to_string(),
+                url: format!("http://{addr}/"),
+                headers: vec![],
+                body: None,
+                credentials: Credentials::default(),
+                mode: FetchMode::NoCors,
+            },
+            tx,
+        )
+        .await;
+        let result = rx.try_recv().expect("a result");
+        assert!(
+            result.ok,
+            "a same-origin `no-cors` answer is readable: {:?}",
+            result.error
+        );
+        assert_eq!(result.status, 200);
+        assert!(result.error.is_none());
+        assert!(
+            result.headers.to_ascii_lowercase().contains("content-type"),
+            "the readable answer keeps its headers: {}",
+            result.headers
+        );
+        assert_eq!(result.text, "the answer");
+        assert_eq!(result.url, format!("http://{addr}/"));
+
+        let request = server.await.expect("server");
+        assert!(
+            request.to_ascii_lowercase().contains("get /"),
+            "the request must have gone out"
         );
     }
 }
