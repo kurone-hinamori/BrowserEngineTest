@@ -444,18 +444,23 @@ impl DomArena {
     /// such as `selected` or `checked`, presence alone is what counts, so
     /// `selected=""` is still selected.
     pub fn remove_attribute(&self, node_id: u32, name: &str) {
-        let old_value = {
+        // Check for observers first: with none registered, the old value the
+        // recording needs is never looked up.
+        let recording = crate::js::observers::any_registered();
+        let old_value = if recording {
             let nodes = self.nodes.borrow();
             nodes
                 .get(node_id as usize)
                 .and_then(|n| n.get_attr(name).map(|s| s.to_string()))
+        } else {
+            None
         };
         let mut nodes = self.nodes.borrow_mut();
         if let Some(node) = nodes.get_mut(node_id as usize) {
             node.attrs.remove(&LocalName::from(name));
         }
         drop(nodes);
-        if crate::js::observers::any_registered() {
+        if recording {
             crate::js::observers::note_attribute_changed(node_id, name, old_value);
         }
     }

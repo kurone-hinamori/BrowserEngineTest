@@ -329,6 +329,25 @@ pub struct ArutoApp {
     window_geometry_stale: bool,
 }
 
+/// When the app goes away, every page's scripts and callbacks go with it.
+///
+/// The JS thread-local tables (timers, XHR, fetch, observers, websockets) and
+/// the document URL outlive any one `Page`, so they are reset here the same
+/// way `load_page` resets them before building a new document. Without this,
+/// a `JsObject` parked under a timer or observer id keeps the JS heap alive
+/// past the app, and a later `Page` in the same process would see the
+/// outgoing app's entries.
+impl Drop for ArutoApp {
+    fn drop(&mut self) {
+        crate::js::timers::reset();
+        crate::js::xhr::reset();
+        crate::js::fetch::reset();
+        crate::js::observers::reset();
+        crate::js::websocket::reset();
+        crate::js::dom::set_page_url("");
+    }
+}
+
 /// What a navigation carries when it is a form submission rather than a link.
 struct PostBody {
     /// The fields, already `application/x-www-form-urlencoded`.
