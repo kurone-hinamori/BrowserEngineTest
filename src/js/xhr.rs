@@ -6,12 +6,13 @@
 //! the frame clock, never in the middle of a script that is already running.
 //! This is the same division [`super::websocket`] makes, for the same reason.
 //!
-//! The request goes through [`crate::network::xhr_client_for`], so it carries
-//! the browser's standard headers and honours certificate exceptions like
-//! every other fetch. It always carries credentials, but the shared jar is
-//! handled by hand rather than by the client: a credentialed hop's `Cookie`
-//! header is taken from the jar, and an answer's `Set-Cookie` is stored
-//! only once that hop's share check passed. Redirects are
+//! The request goes through [`crate::network::jarless_client_for`], so it
+//! carries the browser's standard headers and honours certificate
+//! exceptions like every other fetch. It always carries credentials, but
+//! the shared jar is handled by hand rather than by the client: a
+//! credentialed hop's `Cookie` header is taken from the jar, and an
+//! answer's `Set-Cookie` is stored only once that hop's share check
+//! passed. Redirects are
 //! walked one hop at a time here rather than by the HTTP client, so that every
 //! hop passes the same scope checks the document's own request did. Nothing
 //! here is a way around a site: the URL scoping rules are the same ones the
@@ -27,7 +28,7 @@ use boa_engine::{
 };
 
 use crate::network::security::{
-    Csp, ResourceKind, SubresourceDecision, check_subresource, cors_allows,
+    Csp, Origin, ResourceKind, SubresourceDecision, check_subresource, cors_allows, same_origin,
 };
 use crate::network::MAX_REDIRECTS;
 
@@ -657,16 +658,20 @@ async fn fetch_with_scopes(request: PendingRequest) -> XhrResult {
         // the hop's `Cookie` header is taken from it here, and an
         // answer's `Set-Cookie` is saved below only once that hop's
         // share check passed.
-        let client = crate::network::xhr_client_for(&url);
+        let client = crate::network::jarless_client_for(&url);
         let mut builder = client.request(method.clone(), &url).timeout(REQUEST_TIMEOUT);
-        if let Some(parsed) = reqwest::Url::parse(&url).ok() {
-            // What the jar holds for this URL, or nothing: domain, path,
-            // `Secure` and expiry are the jar's own rules to apply.
-            let cookies =
-                reqwest::cookie::CookieStore::cookies(&**crate::network::cookie_jar(), &parsed);
-            if let Some(cookies) = cookies {
-                builder = builder.header(reqwest::header::COOKIE, cookies);
+        // A cross-origin request names the page's origin, as a browser's
+        // does. An opaque origin (a `null` page) sends nothing.
+        if !same_origin(&request.page_url, &url) {
+            if let Some(origin) = Origin::parse(&request.page_url) {
+                builder = builder.header(reqwest::header::ORIGIN, origin.serialize());
             }
+        }
+        // What the jar holds for this URL, or nothing: domain, path,
+        // `Secure` and expiry are the jar's own rules to apply. XHR always
+        // carries credentials, so every hop takes the header.
+        if let Some(header) = crate::network::cookie_header(&url) {
+            builder = builder.header(reqwest::header::COOKIE, header);
         }
         for (name, value) in &request.headers {
             if let (Ok(name), Ok(value)) = (
@@ -796,21 +801,7 @@ fn redirect_target(response: &reqwest::Response) -> Option<String> {
 /// touched, and per hop, so a later hop's request sees what an earlier
 /// hop's answer set.
 fn save_hop_cookies(response: &reqwest::Response, url: &str) {
-    let headers: Vec<reqwest::header::HeaderValue> = response
-        .headers()
-        .get_all(reqwest::header::SET_COOKIE)
-        .iter()
-        .cloned()
-        .collect();
-    if headers.is_empty() {
-        return;
-    }
-    let Ok(parsed) = reqwest::Url::parse(url) else {
-        return;
-    };
-    let jar = crate::network::cookie_jar();
-    reqwest::cookie::CookieStore::set_cookies(&**jar, &mut headers.iter(), &parsed);
-    crate::network::save_cookies();
+    crate::network::save_cookie_header(response, url);
 }
 
 /// What the page sees when a request never produced a usable answer: a
@@ -1716,5 +1707,98 @@ mod tests {
             jar_cookies.contains("c_seeded_kept"),
             "the jar's own cookie must survive a refused answer untouched"
         );
+    }
+
+    #[tokio::test]
+    async fn a_redirect_hop_without_a_share_is_refused_at_the_hop() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let first = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let second = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let first_addr = first.local_addr().expect("local address");
+        let second_addr = second.local_addr().expect("local address");
+
+        // The page's own origin points at a second server, which points
+        // back home. The second server's answer carries no share header:
+        // the gate judges the hop's answer itself, so the walk stops there
+        // even though the final answer the walk would have reached — a
+        // same-origin 200 — is readable. A walk that gated only the final
+        // URL would have followed through and read it. XHR always carries
+        // credentials, so even a `*` answer would be refused here; the
+        // absent header makes the hop unshared under any rule.
+        let first_server = tokio::spawn(async move {
+            let (mut socket, _) = first.accept().await.expect("accept");
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                let n = socket.read(&mut chunk).await.expect("read");
+                if n == 0 {
+                    break;
+                }
+                request.extend_from_slice(&chunk[..n]);
+                if request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let response = format!(
+                "HTTP/1.1 302 Found\r\nlocation: http://{second_addr}/mid\r\ncontent-length: 0\r\n\r\n"
+            );
+            socket.write_all(response.as_bytes()).await.expect("write");
+            socket.flush().await.expect("flush");
+        });
+        // The answer under judgment: a 302 back to the page's origin, but
+        // with no `Access-Control-Allow-Origin` — a hop's answer is as
+        // unshared as a final one.
+        let second_server = tokio::spawn(async move {
+            let (mut socket, _) = second.accept().await.expect("accept");
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                let n = socket.read(&mut chunk).await.expect("read");
+                if n == 0 {
+                    break;
+                }
+                request.extend_from_slice(&chunk[..n]);
+                if request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let response = format!(
+                "HTTP/1.1 302 Found\r\nlocation: http://{first_addr}/final\r\ncontent-length: 0\r\n\r\n"
+            );
+            socket.write_all(response.as_bytes()).await.expect("write");
+            socket.flush().await.expect("flush");
+        });
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        perform(
+            PendingRequest {
+                id: 1,
+                generation: current_generation(),
+                method: "GET".to_string(),
+                url: format!("http://{first_addr}/start"),
+                headers: vec![],
+                body: None,
+                page_url: format!("http://{first_addr}/"),
+                csp: None,
+            },
+            tx,
+        )
+        .await;
+        let result = rx.try_recv().expect("a result");
+        assert!(
+            !result.ok,
+            "a hop whose answer is unshared must stop the walk"
+        );
+        assert_eq!(result.status, 0);
+
+        // Both servers were reached: the hop went out and its answer is
+        // what the gate judged, not a refusal before the send.
+        first_server.await.expect("first server");
+        second_server.await.expect("second server");
     }
 }

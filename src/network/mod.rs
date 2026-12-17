@@ -751,88 +751,82 @@ pub fn anon_client_for(url: &str) -> &'static reqwest::Client {
     }
 }
 
-/// The client XMLHttpRequest uses: same default headers and user agent as
-/// [`HTTP_CLIENT`], but **no cookie jar**, and no redirects followed on its
-/// own.
+/// The jar-less client [`crate::js::xhr`] and `fetch()` use for every hop:
+/// same default headers and user agent as [`HTTP_CLIENT`], but **no cookie
+/// jar**, and no redirects followed on its own.
 ///
-/// XHR has to apply its scope checks (CSP `connect-src`, mixed content) to
-/// every redirect hop, including the 3xx's own `Location`, which a client
-/// that follows redirects internally does not allow. The 3xx comes back
-/// instead, and [`crate::js::xhr`] walks the hops itself.
+/// Both engines have to apply their scope checks (CSP `connect-src`, mixed
+/// content, CORS) to every redirect hop, including the 3xx's own
+/// `Location`, which a client that follows redirects internally does not
+/// allow. The 3xx comes back instead, and [`crate::js::xhr`] /
+/// [`crate::js::fetch`] walk the hops themselves.
 ///
 /// The jar-less client also keeps the jar's rules in the request's own
 /// hands: a client that carries the jar stores every `Set-Cookie` during
-/// the request, including from an answer a CORS check then refuses. XHR
-/// takes the hop's `Cookie` header from the jar by hand and stores an
-/// answer's `Set-Cookie` itself, only once that hop's share check passed.
-static XHR_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+/// the request, including from an answer a share check then refuses. The
+/// engines take the hop's `Cookie` header from the jar by hand
+/// ([`cookie_header`]) and store an answer's `Set-Cookie` themselves
+/// ([`save_cookie_header`]), only once that hop's share check passed.
+static JARLESS_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder()
         .user_agent(USER_AGENT)
         .default_headers(browser_default_headers())
         .redirect(reqwest::redirect::Policy::none())
         .build()
-        .expect("Failed to build the XMLHttpRequest HTTP client")
+        .expect("Failed to build the jar-less HTTP client")
 });
 
-/// [`XHR_CLIENT`], for hosts the user has granted a certificate exception to.
-static XHR_INSECURE_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+/// [`JARLESS_CLIENT`], for hosts the user has granted a certificate
+/// exception to.
+static JARLESS_INSECURE_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder()
         .user_agent(USER_AGENT)
         .default_headers(browser_default_headers())
         .redirect(reqwest::redirect::Policy::none())
         .danger_accept_invalid_certs(true)
         .build()
-        .expect("Failed to build the certificate-exception XMLHttpRequest client")
+        .expect("Failed to build the certificate-exception jar-less client")
 });
 
-/// The XMLHttpRequest client for this URL: the same choice [`client_for`]
-/// makes between the verifying one and the certificate-exception one.
-pub fn xhr_client_for(url: &str) -> &'static reqwest::Client {
+/// The jar-less client for this URL: the same choice [`client_for`] makes
+/// between the verifying one and the certificate-exception one.
+pub fn jarless_client_for(url: &str) -> &'static reqwest::Client {
     match security::host_of(url) {
-        Some(host) if security::has_cert_exception(&host) => &XHR_INSECURE_CLIENT,
-        _ => &XHR_CLIENT,
+        Some(host) if security::has_cert_exception(&host) => &JARLESS_INSECURE_CLIENT,
+        _ => &JARLESS_CLIENT,
     }
 }
 
-/// The jar-less client `fetch()` uses for every hop: same user agent and
-/// default headers as [`HTTP_CLIENT`], but **no cookie jar**, and no
-/// redirects followed on its own.
-///
-/// `fetch()` walks its redirect hops itself, the way [`crate::js::xhr`]
-/// does, so that every hop passes the same scope checks — including the
-/// share check that decides whether a hop's `Set-Cookie` may be stored. A
-/// client that carries the jar would store every `Set-Cookie` during the
-/// request itself, even from an answer a later check refuses. So the jar is
-/// handled by hand instead: [`crate::js::fetch`] takes a credentialed
-/// hop's `Cookie` header from the jar, and stores an answer's `Set-Cookie`
-/// itself, only once that hop's share check passed.
-static FETCH_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
-    reqwest::Client::builder()
-        .user_agent(USER_AGENT)
-        .default_headers(browser_default_headers())
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .expect("Failed to build the jar-less fetch HTTP client")
-});
+/// The jar's `Cookie` header for a request to `url` (PR #12 item 4: the one
+/// copy both engines' hop loops share — fetch.rs and xhr.rs used to carry
+/// byte-identical request-side blocks). Every matching cookie goes, HttpOnly
+/// included; `None` when nothing matches or the URL does not parse. The
+/// caller decides whether the hop may carry the jar at all — this only
+/// builds the header.
+pub fn cookie_header(url: &str) -> Option<reqwest::header::HeaderValue> {
+    let parsed = reqwest::Url::parse(url).ok()?;
+    <cookies::CookieJar as reqwest::cookie::CookieStore>::cookies(&COOKIE_JAR, &parsed)
+}
 
-/// [`FETCH_CLIENT`], for hosts the user has granted a certificate exception to.
-static FETCH_INSECURE_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
-    reqwest::Client::builder()
-        .user_agent(USER_AGENT)
-        .default_headers(browser_default_headers())
-        .redirect(reqwest::redirect::Policy::none())
-        .danger_accept_invalid_certs(true)
-        .build()
-        .expect("Failed to build the certificate-exception jar-less fetch client")
-});
-
-/// The jar-less fetch client for this URL: the same choice [`client_for`]
-/// makes between the verifying one and the certificate-exception one.
-pub fn fetch_client_for(url: &str) -> &'static reqwest::Client {
-    match security::host_of(url) {
-        Some(host) if security::has_cert_exception(&host) => &FETCH_INSECURE_CLIENT,
-        _ => &FETCH_CLIENT,
+/// Collects the hop's `Set-Cookie` headers into the project-local jar
+/// (PR #12 item 4: the one copy both engines' hop loops share) and flushes
+/// them to the file store once. The caller decides whether the hop may save
+/// at all (fetch.rs gates on credentials and hop anonymity; xhr.rs always
+/// saves its hop's answers); this only moves what the response carried.
+pub fn save_cookie_header(response: &reqwest::Response, url: &str) {
+    let Ok(parsed_url) = reqwest::Url::parse(url) else {
+        return;
+    };
+    let headers = response.headers().get_all(reqwest::header::SET_COOKIE);
+    if headers.iter().next().is_none() {
+        return;
     }
+    <cookies::CookieJar as reqwest::cookie::CookieStore>::set_cookies(
+        &COOKIE_JAR,
+        &mut headers.iter(),
+        &parsed_url,
+    );
+    crate::network::save_cookies();
 }
 
 /// Fetch a subresource that the CORS rules apply to, such as a web font.
