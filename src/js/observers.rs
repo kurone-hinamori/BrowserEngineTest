@@ -99,6 +99,12 @@ struct Observation {
     /// The document generation the observation was made under. A pump skips
     /// (and never delivers) observations from an earlier generation.
     generation: u64,
+    /// The registration stamp the observation was made under: the value of
+    /// `REGISTRATION` when it was created. `disconnect()` bumps the counter,
+    /// so a pump that claimed records before a callback disconnected and
+    /// re-observed sees a mismatch and drops the pre-disconnect records
+    /// instead of delivering them to the fresh registration.
+    registration: u64,
     // --- MutationObserver options ---
     /// Watch the target's child list.
     child_list: bool,
@@ -149,6 +155,7 @@ impl Observation {
             observer_id,
             node_id,
             generation,
+            registration: current_registration(),
             child_list: false,
             attributes: false,
             attribute_old_value: false,
@@ -276,6 +283,12 @@ thread_local! {
     static NEXT_OBSERVER_ID: std::cell::Cell<u32> = const { std::cell::Cell::new(1) };
     /// The document generation observations belong to.
     static GENERATION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The registration generation: bumped on every `disconnect()` and on
+    /// [`reset`]. Each observation stamps the value it was registered under,
+    /// so a pump that claimed records before a callback called `disconnect()`
+    /// can tell that a later `observe()` on the same observer instance is a
+    /// fresh registration and must not receive the pre-disconnect records.
+    static REGISTRATION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// The generation observations registered under belong to.
@@ -307,13 +320,32 @@ pub fn set_generation(generation: u64) {
 ///
 /// Called when a page is replaced or torn down, alongside the timer and XHR
 /// resets. The generation is bumped so records queued under the old document
-/// are dropped even if they outlive the reset.
+/// are dropped even if they outlive the reset, and the registration counter
+/// with it, so nothing registered before the reset matches a later delivery.
 pub fn reset() {
     OBSERVATIONS.with(|observations| observations.borrow_mut().clear());
     PARKED.with(|parked| parked.borrow_mut().clear());
     QUEUES.with(|queues| queues.borrow_mut().clear());
     GENERATION.with(|generation| {
         generation.set(generation.get().wrapping_add(1));
+    });
+    bump_registration();
+}
+
+/// The registration stamp a new observation belongs to.
+fn current_registration() -> u64 {
+    REGISTRATION.with(|registration| registration.get())
+}
+
+/// Start a new registration generation, invalidating every observation
+/// registered before it.
+///
+/// Called by `disconnect()` and [`reset`]: a pump that claimed records under
+/// an older stamp drops them even if the same observer instance re-registers
+/// before the pump's callbacks run.
+fn bump_registration() {
+    REGISTRATION.with(|registration| {
+        registration.set(registration.get().wrapping_add(1));
     });
 }
 
@@ -469,7 +501,7 @@ pub fn pump(
     // array, already built. The delivery loop below runs script, and a
     // callback that mutates the DOM pushes fresh records into a fresh queue;
     // those survive for the next pump.
-    let mut deliveries: Vec<(JsObject, JsObject, JsArray, ObserverId)> = Vec::new();
+    let mut deliveries: Vec<(JsObject, JsObject, JsArray, ObserverId, u64)> = Vec::new();
     {
         let observations = OBSERVATIONS.with(|observations| observations.borrow().clone());
         for (observer_id, mut queue) in taken {
@@ -493,7 +525,7 @@ pub fn pump(
             mine.sort_by_key(|(obs_key, _)| *obs_key);
             let mut claimed = vec![false; queue.len()];
             let mut records: Vec<JsObject> = Vec::new();
-            let mut callback_side: Option<(JsObject, JsObject)> = None;
+            let mut callback_side: Option<(JsObject, JsObject, u64)> = None;
             for (_, observation) in &mine {
                 if !observation.child_list && !observation.attributes {
                     // Nothing this observation asked for can match a record.
@@ -527,14 +559,17 @@ pub fn pump(
                 if matched.is_empty() {
                     continue;
                 }
-                callback_side =
-                    Some((observation.callback.clone(), observation.observer_obj.clone()));
+                callback_side = Some((
+                    observation.callback.clone(),
+                    observation.observer_obj.clone(),
+                    observation.registration,
+                ));
                 records.extend(build_mutation_records(context, arena, observation, matched));
             }
             if records.is_empty() {
                 continue;
             }
-            let Some((callback, observer_obj)) = callback_side else {
+            let Some((callback, observer_obj, registration)) = callback_side else {
                 continue;
             };
             // Build the argument array before calling the callback: the
@@ -544,7 +579,7 @@ pub fn pump(
                 records.into_iter().map(JsValue::from).collect::<Vec<JsValue>>(),
                 context,
             );
-            deliveries.push((callback, observer_obj, array, observer_id));
+            deliveries.push((callback, observer_obj, array, observer_id, registration));
         }
     }
     // The taken queues are not put back: every record has now been offered to
@@ -556,17 +591,24 @@ pub fn pump(
 
     // Deliver the mutation callbacks: one per observer per pump, with the
     // merged record array.
-    for (callback, observer_obj, array, observer_id) in deliveries {
+    for (callback, observer_obj, array, observer_id, registration) in deliveries {
         // A callback earlier in this same pump may have called
         // `disconnect()` (or the observer's document was replaced), which
         // removes its observations from OBSERVATIONS. The spec delivers
         // nothing to a disconnected observer, so skip it: its records were
-        // already dropped with the taken queues above.
+        // already dropped with the taken queues above. The stamp check goes
+        // one step further: a callback that disconnected *and* re-observed
+        // the same instance leaves fresh observations behind, but those
+        // carry a newer registration stamp, so the records claimed before
+        // the disconnect are not the new registration's to receive.
         let still_connected = OBSERVATIONS.with(|observations| {
             observations
                 .borrow()
                 .values()
-                .any(|observation| observation.observer_id == observer_id)
+                .any(|observation| {
+                    observation.observer_id == observer_id
+                        && observation.registration == registration
+                })
         });
         if !still_connected {
             continue;
@@ -695,11 +737,22 @@ fn intersection_entry(
     // origin. (Clamping changes the area only where the old fallback would
     // have reported the *unclamped* target rect; the strict-overlap answers
     // below are unaffected.)
+    //
+    // A target whose box lies entirely to the right of, or below, the
+    // root's box has no overlap in that axis either (the clamps would
+    // cross: left past root.right(), or top past root.bottom()), so it is
+    // fully detached: report the empty rect at the origin, the same answer
+    // the clamps give when the target is detached to the left of or above
+    // the root, rather than a zero-area rect parked at the target's own
+    // off-root position.
     let intersection = target.intersect(&root).unwrap_or_else(|| {
         let left = target.x.max(root.x);
         let right = target.right().min(root.right());
         let top = target.y.max(root.y);
         let bottom = target.bottom().min(root.bottom());
+        if right < left || bottom < top {
+            return Rect::new(0.0, 0.0, 0.0, 0.0);
+        }
         Rect::new(
             left,
             top,
@@ -1206,6 +1259,17 @@ fn apply_options(
                 // filter matches no attribute, while an absent option
                 // (`None`) matches all of them.
                 observation.attribute_filter = Some(names);
+            } else if filter_present {
+                // A primitive `attributeFilter` (a string, a number, …)
+                // is not a filter: only an object (an array of names)
+                // reaches the branch above. Like the other option errors,
+                // thrown before the observation is stored, so the rejected
+                // call leaves no registration behind.
+                return Err(JsError::from_native(
+                    JsNativeError::typ().with_message(
+                        "MutationObserver.observe requires attributeFilter to be an array",
+                    ),
+                ));
             }
         }
         ObserverKind::Intersection => {
@@ -1626,6 +1690,12 @@ fn disconnect_method(this: &JsValue, _args: &[JsValue], context: &mut Context) -
     QUEUES.with(|queues| {
         queues.borrow_mut().remove(&id);
     });
+    // Bump the registration stamp: records a pump claimed *before* this call
+    // carry the old stamp, and a callback that disconnected and then
+    // re-observed the same instance must not receive them (its fresh
+    // observations stamp with the new value, so the pump's stamp check
+    // drops the stale records).
+    bump_registration();
     Ok(JsValue::undefined())
 }
 
@@ -2864,6 +2934,122 @@ mod tests {
         assert_eq!(
             attribute_of(&page, "log", "data-configurable"),
             Some("true".to_string())
+        );
+    }
+
+    /// A target lying entirely to the right of (or below) the root is fully
+    /// detached on that axis: the fallback reports the empty rect at the
+    /// origin — the same answer a left/above-detached target gets — instead
+    /// of a zero-area rect parked at the target's off-root position.
+    #[test]
+    fn target_fully_off_the_root_reports_an_origin_zero_rect() {
+        // 800x600 viewport; a 50x50 box at left:900 top:100 has no edge
+        // contact with the root (its left is past the root's right).
+        let mut page = page_with_extra(
+            "<div id='box' style='position:absolute;left:900px;top:100px;width:50px;height:50px'></div>",
+            r#"
+            var log = document.getElementById('log');
+            new IntersectionObserver(function (entries) {
+                var r = entries[0].intersectionRect;
+                log.setAttribute('data-rect',
+                    String(r.x) + ':' + String(r.y)
+                    + ':' + String(r.width) + ':' + String(r.height));
+                log.setAttribute('data-isect', String(entries[0].isIntersecting));
+            }).observe(document.getElementById('box'));
+            "#,
+        );
+        assert!(page.pump_observers(None));
+        assert_eq!(
+            attribute_of(&page, "log", "data-rect"),
+            Some("0:0:0:0".to_string())
+        );
+        assert_eq!(
+            attribute_of(&page, "log", "data-isect"),
+            Some("false".to_string())
+        );
+    }
+
+    /// A primitive `attributeFilter` — a string, a number — is not a filter:
+    /// `observe()` throws a real TypeError before the observation is stored,
+    /// instead of promoting `attributes` and silently watching everything.
+    #[test]
+    fn primitive_attribute_filter_throws_type_error() {
+        let mut page = page_at(
+            r#"
+            var out = document.getElementById('out');
+            var log = document.getElementById('log');
+            var results = [];
+            function attempt(fn) {
+                try {
+                    fn();
+                    results.push('no-throw');
+                } catch (e) {
+                    results.push(String(e instanceof TypeError));
+                }
+            }
+            var observer = new MutationObserver(function () {
+                log.setAttribute('data-fired', 'called');
+            });
+            attempt(function () { observer.observe(out, { attributeFilter: 'id' }); });
+            attempt(function () { observer.observe(out, { attributeFilter: 5 }); });
+            log.setAttribute('data-results', results.join(' '));
+            out.setAttribute('data-x', '1');
+            "#,
+        );
+        assert_eq!(
+            attribute_of(&page, "log", "data-results"),
+            Some("true true".to_string())
+        );
+        // The throws left no observation behind: the attribute change queues
+        // nothing and no callback runs.
+        assert!(!page.pump_observers(None));
+        assert_eq!(attribute_of(&page, "log", "data-fired"), None);
+    }
+
+    /// A callback that disconnects another observer *and* re-observes it in
+    /// the same pump must not receive the pre-disconnect records: the fresh
+    /// registration carries a newer stamp, so the batch claimed before the
+    /// disconnect is dropped instead of delivered to the new observation.
+    #[test]
+    fn reobserve_after_disconnect_in_a_callback_gets_no_old_records() {
+        let mut page = page_with_extra(
+            "<div id='other' style='width:10px;height:10px'></div>",
+            r#"
+            var out = document.getElementById('out');
+            var log = document.getElementById('log');
+            var other = document.getElementById('other');
+            var second;
+            var first = new MutationObserver(function () {
+                log.setAttribute('data-first', 'called');
+                second.disconnect();
+                second.observe(other, { attributes: true });
+            });
+            second = new MutationObserver(function () {
+                log.setAttribute('data-second', 'called');
+            });
+            first.observe(out, { attributes: true });
+            second.observe(out, { attributes: true });
+            out.setAttribute('data-x', '1');
+            "#,
+        );
+        assert!(page.pump_observers(None));
+        assert_eq!(
+            attribute_of(&page, "log", "data-first"),
+            Some("called".to_string())
+        );
+        // The record for `out` was claimed before `second.disconnect()` ran,
+        // but that delivery belongs to the old registration: `second`'s
+        // callback does not run in this pump.
+        assert_eq!(attribute_of(&page, "log", "data-second"), None);
+        // The observer stays usable: a change on the freshly observed element
+        // fires in the next pump.
+        page.eval_script(
+            "document.getElementById('other').setAttribute('data-y', '1')",
+        );
+        assert!(page.pump_observers(None));
+        assert_eq!(
+            attribute_of(&page, "log", "data-second"),
+            Some("called".to_string())
         );
     }
 }
