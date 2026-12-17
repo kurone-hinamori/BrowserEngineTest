@@ -10,12 +10,67 @@ pub mod timers;
 pub mod websocket;
 pub mod xhr;
 
-use boa_engine::{Context, Source};
+use boa_engine::{
+    Context, Source,
+    context::ContextBuilder,
+    job::{FutureJob, JobQueue, NativeJob},
+};
 use log::{error, info};
+use std::{cell::RefCell, collections::VecDeque, rc::Rc};
+
+/// A FIFO job queue that behaves exactly like boa's default `SimpleJobQueue`
+/// — run jobs in order, bail out and drop the rest of the queue when one
+/// throws — but logs the error instead of letting it vanish.
+///
+/// `Context::run_jobs` returns `()` in boa 0.19, so a job's failure is only
+/// observable from inside the queue; this type is that inside. Installing it
+/// on every context (see [`new_context_with_logging_queue`]) means the
+/// `context.run_jobs()` call sites in this module, timers, xhr, websocket and
+/// friends all get the logging for free.
+#[derive(Default)]
+pub struct LoggingJobQueue(RefCell<VecDeque<NativeJob>>);
+
+impl JobQueue for LoggingJobQueue {
+    fn enqueue_promise_job(&self, job: NativeJob, _: &mut Context) {
+        self.0.borrow_mut().push_back(job);
+    }
+
+    fn run_jobs(&self, context: &mut Context) {
+        // The borrow must not span `job.call`: running a job can enqueue more.
+        let mut next_job = self.0.borrow_mut().pop_front();
+        while let Some(job) = next_job {
+            if let Err(err) = job.call(context) {
+                error!("a queued microtask job failed, dropping the rest of the queue: {err}");
+                self.0.borrow_mut().clear();
+                return;
+            }
+            next_job = self.0.borrow_mut().pop_front();
+        }
+    }
+
+    fn enqueue_future_job(&self, future: FutureJob, context: &mut Context) {
+        let job = pollster::block_on(future);
+        self.enqueue_promise_job(job, context);
+    }
+}
+
+/// Build a context with [`LoggingJobQueue`] installed as its job queue.
+fn new_context_with_logging_queue() -> Context {
+    match ContextBuilder::new()
+        .job_queue(Rc::new(LoggingJobQueue::default()))
+        .build()
+    {
+        Ok(context) => context,
+        Err(e) => {
+            error!("Failed to install the logging job queue, using the default: {e}");
+            Context::default()
+        }
+    }
+}
 
 /// Initialize a new JavaScript engine context.
 pub fn init_js_engine() -> Context {
-    let mut context = Context::default();
+    let mut context = new_context_with_logging_queue();
     if let Err(e) = dom::init_dom_bindings(&mut context) {
         error!("Failed to initialize DOM bindings: {}", e);
     }
@@ -28,7 +83,7 @@ pub fn init_js_engine() -> Context {
 
 /// Initialize a JavaScript engine context connected to a real DOM arena.
 pub fn init_js_engine_with_arena(arena: dom::SharedArena) -> Context {
-    let mut context = Context::default();
+    let mut context = new_context_with_logging_queue();
     if let Err(e) = dom::init_dom_bindings_with_arena(&mut context, arena) {
         error!("Failed to initialize DOM bindings with arena: {}", e);
     }
@@ -462,5 +517,93 @@ mod tests {
         let target_id = page.arena.find_by_id("greeting").unwrap();
         let text = page.arena.get_text_content(target_id);
         assert_eq!(text, "Hello World from Boa JS!");
+    }
+
+    /// Errors raised while draining the job queue must not vanish: the
+    /// `LoggingJobQueue` installed on every context logs them (boa's default
+    /// `SimpleJobQueue` clears the queue on the first failing job without a
+    /// word), and — like `SimpleJobQueue` — the rest of the queue is dropped
+    /// so a broken job cannot spin forever.
+    #[test]
+    fn a_failing_job_is_logged_and_the_rest_of_the_queue_is_dropped() {
+        use boa_engine::{JsError, JsNativeError, JsValue};
+        use std::cell::Cell;
+
+        /// Nothing in the test suite installs a logger (`env_logger` is only
+        /// initialised in `main`), so this is the one and only installation.
+        static CAPTURED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+        struct CapturingLogger;
+
+        impl log::Log for CapturingLogger {
+            fn enabled(&self, metadata: &log::Metadata) -> bool {
+                metadata.level() <= log::Level::Error
+            }
+            fn log(&self, record: &log::Record) {
+                CAPTURED.lock().unwrap().push(record.args().to_string());
+            }
+            fn flush(&self) {}
+        }
+
+        // `set_boxed_logger` installs the logger but leaves the runtime
+        // maximum level at its initial `Off` — only a logging implementation
+        // such as `env_logger::init` raises it — so raise it here, or every
+        // logging macro expands to a no-op.
+        let _ = log::set_boxed_logger(Box::new(CapturingLogger));
+        log::set_max_level(log::LevelFilter::Error);
+        CAPTURED.lock().unwrap().clear();
+
+        let mut ctx = init_js_engine();
+        let queue = ctx.job_queue();
+
+        let first_ran = Rc::new(Cell::new(false));
+        let third_ran = Rc::new(Cell::new(false));
+        {
+            let flag = Rc::clone(&first_ran);
+            queue.enqueue_promise_job(
+                NativeJob::new(move |_| {
+                    flag.set(true);
+                    Ok(JsValue::undefined())
+                }),
+                &mut ctx,
+            );
+        }
+        queue.enqueue_promise_job(
+            NativeJob::new(|_| {
+                Err(JsError::from(
+                    JsNativeError::typ().with_message("boom-job-failed"),
+                ))
+            }),
+            &mut ctx,
+        );
+        {
+            let flag = Rc::clone(&third_ran);
+            queue.enqueue_promise_job(
+                NativeJob::new(move |_| {
+                    flag.set(true);
+                    Ok(JsValue::undefined())
+                }),
+                &mut ctx,
+            );
+        }
+
+        ctx.run_jobs();
+
+        assert!(
+            first_ran.get(),
+            "the job before the failing one must still run"
+        );
+        assert!(
+            !third_ran.get(),
+            "the rest of the queue must be dropped after a failing job"
+        );
+        assert!(
+            CAPTURED
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|message| message.contains("boom-job-failed")),
+            "the failing job's error must be logged, not silently dropped"
+        );
     }
 }
