@@ -848,9 +848,11 @@ async fn fetch_with_scopes(request: PendingFetch) -> FetchResult {
     // The fetch spec's taint flag: it starts `same-origin` and turns
     // `same-site` at the first redirect hop that is neither same-origin
     // with the previous URL nor same-origin with the request's origin —
-    // page A → cross-origin B → back to A is tainted, A → B → B's cousin
-    // is not. A tainted hop goes out anonymously, and its answer can only
-    // pass the `*` rule.
+    // page A → cross-origin B → back to A is tainted, and so is A → B →
+    // B's cousin: that hop lands on an origin that is neither the
+    // previous hop's nor the page's. A tainted hop goes out anonymously,
+    // and its answer can only pass the `*` rule or name the serialized
+    // origin `null`.
     let mut tainted = false;
     let response = loop {
         // Every hop rides the jar-less client: a client that carries the
@@ -1064,13 +1066,14 @@ async fn fetch_with_scopes(request: PendingFetch) -> FetchResult {
 /// a same-origin one is an ordinary readable response, so the check would
 /// have nothing to refuse either way.
 ///
-/// A **tainted** hop is the exception to the same-origin shortcut: only the
-/// `*` rule can pass its answer, even when the hop came back to the page's
-/// own origin. The taint means the request passed through another origin on
+/// A **tainted** hop is the exception to the same-origin shortcut: only
+/// the `*` rule, or an answer naming the serialized origin `null`, can
+/// pass its answer, even when the hop came back to the page's own
+/// origin. The taint means the request passed through another origin on
 /// its way here, and the spec's "serialize a request origin" then returns
-/// the string `null` rather than the page's origin, so an answer naming the
-/// page's origin exactly can never match. A same-origin answer with no
-/// `Access-Control-Allow-Origin` at all is not shared with it either.
+/// the string `null` rather than the page's origin, so an answer naming
+/// the page's origin exactly can never match. A same-origin answer with
+/// no `Access-Control-Allow-Origin` at all is not shared with it either.
 fn hop_allowed(
     mode: FetchMode,
     hop_anonymous: bool,
@@ -1089,10 +1092,11 @@ fn hop_allowed(
                 // the CORS check compares that serialized origin against
                 // the answer's `Access-Control-Allow-Origin`: an answer
                 // naming the page's origin exactly can never match, so
-                // only the `*` rule can pass (the spec allows `*` for a
+                // only the `*` rule or an answer naming the serialized
+                // origin `null` can pass (the spec allows `*` for a
                 // request that carries no credentials, and a tainted hop
                 // always goes out anonymously).
-                allow_origin.map(str::trim) == Some("*")
+                matches!(allow_origin.map(str::trim), Some("*") | Some("null"))
             } else if hop_anonymous {
                 cors_allows_anonymous(page_url, url, allow_origin)
             } else {
@@ -1650,6 +1654,17 @@ mod tests {
         listener: tokio::net::TcpListener,
         location: String,
     ) -> (String, String) {
+        serve_redirect_then_answer(listener, location, String::new()).await
+    }
+
+    /// Like [`serve_redirect_then_plain`], but the second answer carries
+    /// `extra_headers`, so a test can give the final hop a specific
+    /// `Access-Control-Allow-Origin` (an empty string answers none).
+    async fn serve_redirect_then_answer(
+        listener: tokio::net::TcpListener,
+        location: String,
+        extra_headers: String,
+    ) -> (String, String) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let (mut socket, _) = listener.accept().await.expect("accept");
@@ -1687,7 +1702,7 @@ mod tests {
         }
         let body = b"the answer";
         let response = format!(
-            "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\n\r\n",
+            "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\n{extra_headers}\r\n",
             body.len()
         );
         socket.write_all(response.as_bytes()).await.expect("write");
@@ -2939,8 +2954,9 @@ access-control-allow-origin: *\r\ncontent-length: 10\r\n\r\nthe answer";
         // is what taints the request. The last hop is back on the page's
         // own origin, but the request is tainted from here on: it goes
         // out without the jar, names `Origin: null`, and its answer may
-        // only pass the `*` rule — one with no `Access-Control-Allow-
-        // Origin` at all is refused even though the URL is same-origin.
+        // only pass the `*` rule or name the serialized origin `null` —
+        // one with no `Access-Control-Allow-Origin` at all is refused
+        // even though the URL is same-origin.
         let home_server = tokio::spawn(serve_redirect_then_plain(
             home,
             format!("http://{away_addr}/"),
@@ -2977,7 +2993,7 @@ access-control-allow-origin: *\r\ncontent-length: 10\r\n\r\nthe answer";
         let error = result.error.expect("a rejection reason");
         assert!(
             error.contains("was not shared with this origin"),
-            "a tainted hop's answer must pass the `*` rule only, got: {error}"
+            "a tainted hop's answer must pass the `*` rule or name the serialized origin `null`, got: {error}"
         );
 
         let (first_request, last_request) = home_server.await.expect("server");
@@ -3004,6 +3020,68 @@ access-control-allow-origin: *\r\ncontent-length: 10\r\n\r\nthe answer";
                 .contains(&format!("origin: http://{home_addr}")),
             "the untainted cross-origin hop names the page's origin, got: {away_request}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_tainted_hop_back_home_reads_an_answer_sharing_the_serialized_null_origin() {
+        let home = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let home_addr = home.local_addr().expect("local address");
+        let away = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let away_addr = away.local_addr().expect("local address");
+
+        // The same chain as the wildcard-share test above — home →
+        // away → home, the request tainted at the away hop — but the
+        // last answer names the serialized origin `null`, which is
+        // exactly what the spec's "serialize a request origin" returns
+        // for a tainted request. That share matches, so the tainted hop
+        // reads the answer.
+        let home_server = tokio::spawn(serve_redirect_then_answer(
+            home,
+            format!("http://{away_addr}/"),
+            "access-control-allow-origin: null\r\n".to_string(),
+        ));
+        let away_server = tokio::spawn(serve_redirect(
+            away,
+            format!("http://{home_addr}/back"),
+            format!("access-control-allow-origin: http://{home_addr}\r\n"),
+        ));
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        perform(
+            PendingFetch {
+                id: 1,
+                generation: current_generation(),
+                page_url: format!("http://{home_addr}/"),
+                csp: None,
+                method: "GET".to_string(),
+                url: format!("http://{home_addr}/start"),
+                headers: vec![],
+                body: None,
+                credentials: Credentials::Include,
+                mode: FetchMode::default(),
+            },
+            tx,
+        )
+        .await;
+        let result = rx.try_recv().expect("a result");
+        assert!(
+            result.ok,
+            "a tainted hop's answer naming the serialized origin `null` is shared with it: {:?}",
+            result.error
+        );
+        assert_eq!(result.status, 200);
+        assert_eq!(result.text, "the answer");
+
+        let (_first_request, last_request) = home_server.await.expect("server");
+        assert!(
+            last_request.to_ascii_lowercase().contains("origin: null"),
+            "the hop is still tainted and names `Origin: null`, got: {last_request}"
+        );
+        let _ = away_server.await.expect("server");
     }
 
     #[tokio::test]
