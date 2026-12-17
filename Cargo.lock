@@ -235,7 +235,6 @@ dependencies = [
  "log",
  "markup5ever",
  "parley",
- "pollster",
  "reqwest",
  "resvg",
  "rfd",

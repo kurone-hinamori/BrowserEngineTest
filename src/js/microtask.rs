@@ -120,9 +120,15 @@ mod tests {
 
     /// A page at `url` with the script run.
     ///
-    /// The returned [`TestPage`] clears the registries on drop, while its
-    /// context is still alive, so no parked handle outlives the GC heap.
+    /// The registries are process-global, so `page_at` clears them before
+    /// building the page too: a test must never inherit handles left
+    /// behind by an earlier one. The returned [`TestPage`] clears them
+    /// again on drop, while its context is still alive, so no parked
+    /// handle outlives the GC heap.
     fn page_at(url: &str, script: &str) -> TestPage {
+        crate::js::timers::reset();
+        crate::js::xhr::reset();
+        crate::js::websocket::reset();
         let mut page = Page::new(
             "<html><body><div id='out'></div></body></html>",
             "",

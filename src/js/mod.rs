@@ -11,7 +11,7 @@ pub mod websocket;
 pub mod xhr;
 
 use boa_engine::{
-    Context, Source,
+    Context, JsError, Source,
     context::ContextBuilder,
     job::{FutureJob, JobQueue, NativeJob},
 };
@@ -30,26 +30,47 @@ use std::{cell::RefCell, collections::VecDeque, rc::Rc};
 #[derive(Default)]
 pub struct LoggingJobQueue(RefCell<VecDeque<NativeJob>>);
 
+impl LoggingJobQueue {
+    /// Run queued jobs in order, stopping at the first failing one and
+    /// dropping the rest (the `SimpleJobQueue` behaviour). Returns that
+    /// job's error so [`JobQueue::run_jobs`] can log it; keeping the drain
+    /// separate is what lets its tests assert on the outcome directly
+    /// instead of installing a process-global logger.
+    fn drain(&self, context: &mut Context) -> Result<(), JsError> {
+        // The borrow must not span `job.call`: running a job can enqueue more.
+        let mut next_job = self.0.borrow_mut().pop_front();
+        while let Some(job) = next_job {
+            if let Err(err) = job.call(context) {
+                self.0.borrow_mut().clear();
+                return Err(err);
+            }
+            next_job = self.0.borrow_mut().pop_front();
+        }
+        Ok(())
+    }
+}
+
 impl JobQueue for LoggingJobQueue {
     fn enqueue_promise_job(&self, job: NativeJob, _: &mut Context) {
         self.0.borrow_mut().push_back(job);
     }
 
     fn run_jobs(&self, context: &mut Context) {
-        // The borrow must not span `job.call`: running a job can enqueue more.
-        let mut next_job = self.0.borrow_mut().pop_front();
-        while let Some(job) = next_job {
-            if let Err(err) = job.call(context) {
-                error!("a queued microtask job failed, dropping the rest of the queue: {err}");
-                self.0.borrow_mut().clear();
-                return;
-            }
-            next_job = self.0.borrow_mut().pop_front();
+        if let Err(err) = self.drain(context) {
+            error!("a queued microtask job failed, dropping the rest of the queue: {err}");
         }
     }
 
     fn enqueue_future_job(&self, future: FutureJob, context: &mut Context) {
-        let job = pollster::block_on(future);
+        // The continuation must run to completion on this thread, and this
+        // code runs in two different places: inside the app, where the event
+        // loop — and so page script — is nested in a tokio runtime (a nested
+        // `tokio::runtime::Runtime::block_on` panics there, and
+        // `Handle::current()` is only available inside a runtime), and in
+        // tests, where no runtime exists at all. `futures::executor::block_on`
+        // works in both and needs no runtime of its own; the `futures` facade
+        // is already a dependency, which is why it replaces `pollster` here.
+        let job = futures::executor::block_on(future);
         self.enqueue_promise_job(job, context);
     }
 }
@@ -520,41 +541,20 @@ mod tests {
     }
 
     /// Errors raised while draining the job queue must not vanish: the
-    /// `LoggingJobQueue` installed on every context logs them (boa's default
-    /// `SimpleJobQueue` clears the queue on the first failing job without a
-    /// word), and — like `SimpleJobQueue` — the rest of the queue is dropped
-    /// so a broken job cannot spin forever.
+    /// `LoggingJobQueue` installed on every context stops at the first
+    /// failing job, drops the rest of the queue (the `SimpleJobQueue`
+    /// behaviour, so a broken job cannot spin forever), and hands that job's
+    /// error back to [`JobQueue::run_jobs`], which logs it. The drain's
+    /// outcome is what is asserted here; checking the `error!` line itself
+    /// would mean installing a process-global logger for the whole test
+    /// binary, which the queue's design deliberately avoids.
     #[test]
-    fn a_failing_job_is_logged_and_the_rest_of_the_queue_is_dropped() {
-        use boa_engine::{JsError, JsNativeError, JsValue};
+    fn a_failing_job_stops_the_drain_and_yields_its_error() {
+        use boa_engine::{JsNativeError, JsValue};
         use std::cell::Cell;
 
-        /// Nothing in the test suite installs a logger (`env_logger` is only
-        /// initialised in `main`), so this is the one and only installation.
-        static CAPTURED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-
-        struct CapturingLogger;
-
-        impl log::Log for CapturingLogger {
-            fn enabled(&self, metadata: &log::Metadata) -> bool {
-                metadata.level() <= log::Level::Error
-            }
-            fn log(&self, record: &log::Record) {
-                CAPTURED.lock().unwrap().push(record.args().to_string());
-            }
-            fn flush(&self) {}
-        }
-
-        // `set_boxed_logger` installs the logger but leaves the runtime
-        // maximum level at its initial `Off` — only a logging implementation
-        // such as `env_logger::init` raises it — so raise it here, or every
-        // logging macro expands to a no-op.
-        let _ = log::set_boxed_logger(Box::new(CapturingLogger));
-        log::set_max_level(log::LevelFilter::Error);
-        CAPTURED.lock().unwrap().clear();
-
         let mut ctx = init_js_engine();
-        let queue = ctx.job_queue();
+        let queue = LoggingJobQueue::default();
 
         let first_ran = Rc::new(Cell::new(false));
         let third_ran = Rc::new(Cell::new(false));
@@ -587,7 +587,7 @@ mod tests {
             );
         }
 
-        ctx.run_jobs();
+        let outcome = queue.drain(&mut ctx);
 
         assert!(
             first_ran.get(),
@@ -597,13 +597,60 @@ mod tests {
             !third_ran.get(),
             "the rest of the queue must be dropped after a failing job"
         );
+        let err = outcome.expect_err("a failing job's error must surface from the drain");
         assert!(
-            CAPTURED
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|message| message.contains("boom-job-failed")),
-            "the failing job's error must be logged, not silently dropped"
+            err.to_string().contains("boom-job-failed"),
+            "the drain must return the failing job's error for run_jobs to log: {err}"
         );
+    }
+
+    /// A native future job must run to completion even when the page's
+    /// script is nested in a tokio runtime — the app's real shape, where
+    /// the event loop (and so every page script) runs inside a tokio
+    /// runtime's `block_on`. Neither tokio option fits both that context
+    /// and the test context: `tokio::runtime::Runtime::block_on` panics
+    /// when nested in a runtime, and `Handle::current()` only exists
+    /// inside one, while tests have no runtime at all.
+    /// `futures::executor::block_on` (see [`JobQueue::enqueue_future_job`])
+    /// works in both, and this test pins that choice: a tokio-based
+    /// block would panic right here.
+    #[test]
+    fn a_native_future_job_completes_inside_a_tokio_runtime() {
+        use boa_engine::{
+            JsValue,
+            builtins::promise::PromiseState,
+            object::builtins::JsPromise,
+        };
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a current-thread runtime must build");
+        runtime.block_on(async {
+            let mut context = init_js_engine();
+            // The engine path that produces a future job: turning a
+            // native future into a promise enqueues it on the context's
+            // job queue.
+            let promise = JsPromise::from_future(
+                async { Ok::<_, JsError>(JsValue::from(42)) },
+                &mut context,
+            );
+            assert_eq!(
+                promise.state(),
+                PromiseState::Pending,
+                "the future must not be polled before the queue is drained"
+            );
+
+            context.run_jobs();
+
+            // The future job was polled to completion by the queue's
+            // block_on inside the tokio runtime, and its continuation
+            // resolved the promise through the drained queue.
+            assert_eq!(
+                promise.state(),
+                PromiseState::Fulfilled(JsValue::from(42)),
+                "the promise must carry the native future's value"
+            );
+        });
     }
 }

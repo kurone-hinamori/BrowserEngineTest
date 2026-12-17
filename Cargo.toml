@@ -68,7 +68,6 @@ self_update = { version = "0.41", features = ["archive-zip", "compression-zip-de
 rfd = "0.14"
 boa_engine = "0.19"
 boa_gc = "0.19"
-pollster = "0.3"
 flate2 = "1"
 [features]
 memprof = []
