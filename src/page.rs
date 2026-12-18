@@ -593,7 +593,8 @@ impl Page {
             };
             if *now != source.media {
                 log::info!(
-                    "stylesheet {href} switched from media={:?} to {now:?}",
+                    "stylesheet {} switched from media={:?} to {now:?}",
+                    crate::diagnostics::mask_url(href),
                     source.media
                 );
                 source.media = now.clone();

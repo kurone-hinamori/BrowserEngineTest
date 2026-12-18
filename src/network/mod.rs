@@ -248,19 +248,22 @@ pub async fn fetch(url: &str) -> Result<FetchResult, NetworkError> {
             // dropping the encryption altogether, and would do it silently.
             if security::is_certificate_error(&e) {
                 let host = security::host_of(url).unwrap_or_else(|| url.to_string());
-                log::warn!("certificate error for {host}: {e}");
-                return Err(NetworkError::Certificate {
-                    host,
-                    detail: e.to_string(),
-                });
+                // Mask at the source: `without_url()` drops the request URL
+                // from the error text but keeps the source chain, so neither
+                // the log nor the report's `detail` ever sees the full URL.
+                let detail = e.without_url().to_string();
+                log::warn!("certificate error for {host}: {detail}");
+                return Err(NetworkError::Certificate { host, detail });
             }
 
             if url.starts_with("https://") {
                 let http_url = format!("http://{}", &url[8..]);
+                // `e` is moved into the error below, so it cannot be consumed
+                // with `without_url()` here: mask the formatted text instead.
                 log::info!(
-                    "HTTPS fetch failed ({:?}), attempting HTTP fallback: {}",
-                    e,
-                    http_url
+                    "HTTPS fetch failed ({}), attempting HTTP fallback: {}",
+                    crate::diagnostics::mask_error_text(&format!("{e:?}")),
+                    crate::diagnostics::mask_url(&http_url)
                 );
                 if let Ok(response) = client
                     .get(&http_url)
@@ -314,11 +317,12 @@ pub async fn post_form(
         Err(e) => {
             if security::is_certificate_error(&e) {
                 let host = security::host_of(url).unwrap_or_else(|| url.to_string());
-                log::warn!("certificate error for {host}: {e}");
-                return Err(NetworkError::Certificate {
-                    host,
-                    detail: e.to_string(),
-                });
+                // Mask at the source: `without_url()` drops the request URL
+                // from the error text but keeps the source chain, so neither
+                // the log nor the report's `detail` ever sees the full URL.
+                let detail = e.without_url().to_string();
+                log::warn!("certificate error for {host}: {detail}");
+                return Err(NetworkError::Certificate { host, detail });
             }
             Err(NetworkError::Http(e))
         }
@@ -954,7 +958,8 @@ pub async fn fetch_cors(
 
     if !security::cors_allows_anonymous(document_url, &final_url, allow_origin.as_deref()) {
         return Err(NetworkError::Blocked(format!(
-            "{final_url} was refused by CORS (Access-Control-Allow-Origin: {})",
+            "{} was refused by CORS (Access-Control-Allow-Origin: {})",
+            crate::diagnostics::mask_url(&final_url),
             allow_origin.as_deref().unwrap_or("absent")
         )));
     }
@@ -989,7 +994,7 @@ pub async fn get_with_cache(
     if let Some(entry) = &cached {
         match cache::decide(&entry.policy, entry.age()) {
             cache::CacheDecision::Fresh => {
-                log::debug!("cache hit: {url}");
+                log::debug!("cache hit: {}", crate::diagnostics::mask_url(url));
                 return Ok(CachedFetch {
                     bytes: entry.body.clone(),
                     content_type: entry.content_type.clone(),
@@ -1020,7 +1025,7 @@ pub async fn get_with_cache(
 
     if status == reqwest::StatusCode::NOT_MODIFIED {
         if let Some(entry) = cached {
-            log::debug!("cache revalidated: {url}");
+            log::debug!("cache revalidated: {}", crate::diagnostics::mask_url(url));
             cache::refresh(url);
             return Ok(CachedFetch {
                 bytes: entry.body,
@@ -1127,7 +1132,10 @@ pub async fn fetch_image(url: &str) -> Result<Vec<u8>, NetworkError> {
                 if *wait == 0 {
                     break;
                 }
-                log::debug!("rate limited, waiting {wait}ms: {url}");
+                log::debug!(
+                    "rate limited, waiting {wait}ms: {}",
+                    crate::diagnostics::mask_url(url)
+                );
                 tokio::time::sleep(std::time::Duration::from_millis(*wait)).await;
             }
             // Any other answer is the server's final word.
@@ -1214,7 +1222,10 @@ pub async fn resolve_imports(
 
         // Skip already-visited URLs (prevents circular imports)
         if visited.contains(&resolved_url) {
-            log::info!("Skipping already-visited @import URL: {}", resolved_url);
+            log::info!(
+                "Skipping already-visited @import URL: {}",
+                crate::diagnostics::mask_url(&resolved_url)
+            );
             continue;
         }
 
@@ -1224,7 +1235,7 @@ pub async fn resolve_imports(
             Ok(content) => {
                 log::info!(
                     "Fetched @import stylesheet: {} ({} bytes)",
-                    resolved_url,
+                    crate::diagnostics::mask_url(&resolved_url),
                     content.len()
                 );
                 // Recursively resolve imports in the fetched content via Box::pin
@@ -1235,9 +1246,9 @@ pub async fn resolve_imports(
             }
             Err(e) => {
                 log::warn!(
-                    "Failed to fetch @import stylesheet {}: {:?}",
-                    resolved_url,
-                    e
+                    "Failed to fetch @import stylesheet {}: {}",
+                    crate::diagnostics::mask_url(&resolved_url),
+                    crate::diagnostics::mask_error_text(&format!("{e:?}"))
                 );
             }
         }
@@ -1397,13 +1408,17 @@ pub async fn fetch_style_sources(
                 Ok(content) => {
                     log::info!(
                         "Fetched external stylesheet: {} ({} bytes)",
-                        url_clone,
+                        crate::diagnostics::mask_url(&url_clone),
                         content.len()
                     );
                     Some(content)
                 }
                 Err(e) => {
-                    log::warn!("Failed to fetch external stylesheet {}: {:?}", url_clone, e);
+                    log::warn!(
+                        "Failed to fetch external stylesheet {}: {}",
+                        crate::diagnostics::mask_url(&url_clone),
+                        crate::diagnostics::mask_error_text(&format!("{e:?}"))
+                    );
                     None
                 }
             }

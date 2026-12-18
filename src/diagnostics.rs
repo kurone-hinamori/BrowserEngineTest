@@ -190,15 +190,7 @@ pub fn diagnostics_dir() -> std::io::Result<PathBuf> {
 /// suffix on collision: a save never replaces an earlier one.
 pub fn save_report(report: &DiagnosticReport) -> std::io::Result<PathBuf> {
     let dir = diagnostics_dir()?;
-    // The stamp comes from `saved_at`, which a caller builds; keep only
-    // alphanumerics so nothing but digits can ever reach the path, no
-    // matter what the caller put in it.
-    let stamp: String = report
-        .saved_at
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .collect();
-    let base = format!("{}-{}", stamp, url_slug(&report.requested_url));
+    let base = report_file_name(&report.saved_at, &report.requested_url);
     for attempt in 0.. {
         let name = if attempt == 0 {
             format!("{base}.txt")
@@ -225,6 +217,27 @@ pub fn save_report(report: &DiagnosticReport) -> std::io::Result<PathBuf> {
     unreachable!("create_new only fails with AlreadyExists or a real error")
 }
 
+/// The base file name for a saved report: a sanitised stamp, then a URL slug.
+///
+/// The stamp comes from `saved_at`, which a caller builds; keep only
+/// alphanumerics so nothing but digits can ever reach the path, no matter
+/// what the caller put in it. A stamp with nothing alphanumeric left in it
+/// (an empty string, or only punctuation) falls back to `unknown`: an empty
+/// stamp would leave the name starting with the hyphen that joins it to the
+/// slug. [`save_report`] appends `.txt`, plus a `-2`, `-3`, … suffix on
+/// collision.
+fn report_file_name(saved_at: &str, url: &str) -> String {
+    let stamp: String = saved_at
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    if stamp.is_empty() {
+        format!("unknown-{}", url_slug(url))
+    } else {
+        format!("{stamp}-{}", url_slug(url))
+    }
+}
+
 /// A file-name-safe slug of a URL, short enough to keep names readable.
 ///
 /// The query string and the authority's userinfo never reach the file name:
@@ -247,7 +260,20 @@ fn url_slug(url: &str) -> String {
                 None => without_query.to_string(),
             }
         }
-        None => without_query.to_string(),
+        None => {
+            // No scheme, but userinfo can still sit in front of the host
+            // (`user:pass@example.com/path`): same rule as the scheme arm —
+            // everything before the first path separator is the authority,
+            // and the host is what follows the last `@`.
+            let path_start = without_query
+                .find(['/', '\\'])
+                .unwrap_or(without_query.len());
+            let (authority, path) = without_query.split_at(path_start);
+            match authority.rsplit_once('@') {
+                Some((_, host)) => format!("{host}{path}"),
+                None => without_query.to_string(),
+            }
+        }
     };
     let cleaned: String = without_userinfo
         .chars()
@@ -321,17 +347,20 @@ pub fn mask_url(url: &str) -> String {
         parsed.set_username("***").ok();
     }
     if parsed.query().is_some() {
-        let keys: Vec<String> = parsed
-            .query_pairs()
-            .map(|(k, _)| k.into_owned())
-        .collect();
-        // Keep the keys, replace every value. `set_query` re-encodes, and
-        // `*` is outside the query percent-encode set, so `***` survives.
-        let masked_query: String = keys
-            .into_iter()
-            .map(|key| format!("{key}=***"))
-            .collect::<Vec<_>>()
-            .join("&");
+        // Keep the keys, replace every value. The keys are re-encoded on
+        // the way out, not pasted back verbatim: `query_pairs` hands back
+        // the *decoded* key (`a%26b` comes back as `a&b`), and a decoded
+        // key containing `&` or `=` would split the rejoined query into
+        // extra pairs. `form_urlencoded` encodes each key properly;
+        // `set_query` stores the string it is given as-is (it does not
+        // re-encode), so this is the encoding that lands in the URL.
+        let mut masked_query = String::new();
+        {
+            let mut serializer = url::form_urlencoded::Serializer::new(&mut masked_query);
+            for (key, _) in parsed.query_pairs() {
+                serializer.append_pair(key.as_ref(), "***");
+            }
+        }
         parsed.set_query(Some(&masked_query));
     }
     // The fragment never reaches the server; dropping it keeps the masked
@@ -368,6 +397,56 @@ fn unparseable_url_masked(url: &str) -> String {
     out
 }
 
+/// Mask every URL-shaped token inside a formatted error message.
+///
+/// `reqwest::Error`'s `Debug` and `Display` embed the full request URL —
+/// `url: "https://…"` and `… for url (https://…)` — and a source chain can
+/// carry it too, so an error string written to the log or the report would
+/// leak whatever the URL carries. This walks the text, finds tokens that
+/// contain `://` and runs each through [`mask_url`]; everything else passes
+/// through untouched, so the formatting and the classification keywords the
+/// error handling matches on (`TimedOut`, `Connect`, `dns`, …) survive.
+///
+/// Token boundaries are whitespace, quotes, brackets and angle brackets —
+/// the wrappers `Debug`/`Display` use around a URL. Punctuation that can
+/// legitimately appear inside a URL (`.`, `,`, `;`, `=`) is not a boundary,
+/// so a token is never split mid-URL. A URL that itself contains brackets
+/// (rare, e.g. a Wikipedia path) is masked up to the bracket; the fragment
+/// outside it stays as-is.
+pub fn mask_error_text(text: &str) -> String {
+    let is_boundary = |ch: char| {
+        matches!(
+            ch,
+            ' ' | '\t' | '\n' | '\r' | '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>'
+        )
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut token = String::new();
+    for ch in text.chars() {
+        if is_boundary(ch) {
+            mask_token_into(&mut token, &mut out);
+            out.push(ch);
+        } else {
+            token.push(ch);
+        }
+    }
+    mask_token_into(&mut token, &mut out);
+    out
+}
+
+/// Append `token` to `out`, masked when it looks like a URL.
+fn mask_token_into(token: &mut String, out: &mut String) {
+    if token.is_empty() {
+        return;
+    }
+    if token.contains("://") {
+        out.push_str(&mask_url(token));
+    } else {
+        out.push_str(token);
+    }
+    token.clear();
+}
+
 // ---------------------------------------------------------------------------
 // Log capture
 // ---------------------------------------------------------------------------
@@ -390,21 +469,30 @@ impl log::Log for TeeLogger {
         // Only records the wrapped logger accepts reach here (the `log`
         // macros check `enabled` first), so the ring holds exactly what
         // was printed, in order.
-        let mut guard = LOG_RING.lock().unwrap_or_else(|e| e.into_inner());
-        let ring = guard.get_or_insert_with(VecDeque::new);
         let level = record.level();
         let mut line = String::new();
         let _ = writeln!(line, "{:<5} {}: {}", level.as_str(), record.target(), record.args());
-        ring.push_back(line);
-        while ring.len() > LOG_TAIL_LINES {
-            ring.pop_front();
-        }
+        let mut guard = LOG_RING.lock().unwrap_or_else(|e| e.into_inner());
+        let ring = guard.get_or_insert_with(VecDeque::new);
+        push_log_line(ring, line);
         drop(guard);
         self.inner.log(record);
     }
 
     fn flush(&self) {
         self.inner.flush();
+    }
+}
+
+/// Append one formatted line to a log ring, dropping the oldest lines once
+/// it grows past [`LOG_TAIL_LINES`].
+///
+/// Split out from [`TeeLogger::log`] so a test can push into a ring of its
+/// own instead of the process-wide [`LOG_RING`].
+fn push_log_line(ring: &mut VecDeque<String>, line: String) {
+    ring.push_back(line);
+    while ring.len() > LOG_TAIL_LINES {
+        ring.pop_front();
     }
 }
 
@@ -564,6 +652,17 @@ mod tests {
     }
 
     #[test]
+    fn url_slug_drops_userinfo_without_a_scheme() {
+        // No `://` to split on, but userinfo can still sit in front of the
+        // host: the slug must not carry it (finding 1b).
+        assert_eq!(url_slug("user:pass@example.com/a"), "example.com_a");
+        assert_eq!(url_slug("user@example.com"), "example.com");
+        // A string with no authority separator at all is left alone; spaces
+        // are legal in file names, so they are not part of the sanitising.
+        assert_eq!(url_slug("not a url"), "not a url");
+    }
+
+    #[test]
     fn timestamp_is_utc_and_sortable() {
         let ts = utc_timestamp();
         assert_eq!(ts.len(), 15, "expected YYYYMMDD-HHMMSS, got {ts}");
@@ -611,6 +710,22 @@ mod tests {
     }
 
     #[test]
+    fn mask_url_reencodes_query_keys_that_carry_separators() {
+        // Finding 2: `query_pairs` hands back the *decoded* key, so a key
+        // that was percent-encoded (`a%26b`) comes back as `a&b`. Pasting
+        // it back verbatim would split the rejoined query into extra
+        // pairs and leak the rest of the value. The keys must be
+        // re-encoded on the way out.
+        let masked = mask_url("https://example.com/p?a%26b=secret");
+        assert_eq!(masked, "https://example.com/p?a%26b=***");
+        assert!(!masked.contains("secret"));
+        // Same for a key carrying an encoded `=`.
+        let masked = mask_url("https://example.com/p?a%3Db=secret");
+        assert_eq!(masked, "https://example.com/p?a%3Db=***");
+        assert!(!masked.contains("secret"));
+    }
+
+    #[test]
     fn mask_url_keeps_unparseable_urls_safe() {
         // A URL the parser refuses still must not leak its secrets: the
         // fallback masks userinfo and replaces the whole query.
@@ -622,6 +737,37 @@ mod tests {
         // Odd inputs do not panic.
         let _ = mask_url("");
         let _ = mask_url("???");
+    }
+
+    #[test]
+    fn mask_error_text_masks_urls_without_touching_the_rest() {
+        // Finding 1: reqwest::Error's Debug/Display embed the full request
+        // URL. The URL inside the error string must be masked, while the
+        // surrounding formatting and the classification keywords survive.
+        // Debug shape: `kind: Request, url: "https://...", source: ...`.
+        let debug_shaped = "Error { kind: Request, url: \"https://user:pass@example.com/p?token=secret\", source: TimedOut }";
+        let masked = mask_error_text(debug_shaped);
+        assert!(!masked.contains("user"));
+        assert!(!masked.contains("pass"));
+        assert!(!masked.contains("secret"));
+        assert!(masked.contains("https://***@example.com/p?token=***"));
+        // Classification keywords pass through untouched.
+        assert!(masked.contains("TimedOut"));
+        assert!(masked.contains("Request"));
+        assert!(masked.contains("Error { kind:"));
+        // Display shape: `... for url (https://...)`. The query *key*
+        // survives masking by design (only values are masked), so the value
+        // here is what must not leak.
+        let display_shaped = "operation timed out for url (https://example.com/a?token=abc123)";
+        let masked = mask_error_text(display_shaped);
+        assert!(!masked.contains("abc123"));
+        assert!(masked.contains("https://example.com/a?token=***"));
+        assert!(masked.contains("operation timed out"));
+        // Text without any URL passes through byte for byte.
+        let plain = "connection refused (os error 10061)";
+        assert_eq!(mask_error_text(plain), plain);
+        // Empty input is fine.
+        assert_eq!(mask_error_text(""), "");
     }
 
     #[test]
@@ -653,29 +799,20 @@ mod tests {
     fn log_ring_trims_to_the_tail_limit() {
         // Finding 7b: the ring keeps at most LOG_TAIL_LINES lines, oldest
         // dropped first, so a long session cannot grow the report forever.
-        struct NullLogger;
-        impl log::Log for NullLogger {
-            fn enabled(&self, _: &log::Metadata<'_>) -> bool {
-                true
-            }
-            fn log(&self, _: &log::Record<'_>) {}
-            fn flush(&self) {}
+        // The trim logic is exercised on a dedicated ring (finding 4b),
+        // not the process-wide LOG_RING, so the test never writes into
+        // shared state or has to clean up after itself.
+        let mut ring = VecDeque::new();
+        for i in 0..(LOG_TAIL_LINES + 50) {
+            push_log_line(&mut ring, format!("trim-test line {i}"));
         }
-        let tee = TeeLogger {
-            inner: Box::new(NullLogger),
-        };
-        let record = log::Record::builder()
-            .args(format_args!("trim-test line"))
-            .level(log::Level::Info)
-            .target("aruto")
-            .build();
-        for _ in 0..(LOG_TAIL_LINES + 50) {
-            log::Log::log(&tee, &record);
-        }
-        let tail = log_tail();
-        assert_eq!(tail.len(), LOG_TAIL_LINES);
-        // Leave the ring empty so other tests see a clean process state.
-        LOG_RING.lock().unwrap_or_else(|e| e.into_inner()).take();
+        assert_eq!(ring.len(), LOG_TAIL_LINES);
+        // The oldest 50 lines were dropped; the newest line is last.
+        assert_eq!(ring.front().unwrap(), "trim-test line 50");
+        assert_eq!(
+            ring.back().unwrap(),
+            &format!("trim-test line {}", LOG_TAIL_LINES + 49)
+        );
     }
 
     #[test]
@@ -748,6 +885,22 @@ mod tests {
         assert!(!name.contains(".."));
         assert!(path.starts_with(std::env::temp_dir()));
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn report_file_name_falls_back_when_the_stamp_is_empty() {
+        // Finding 3: a `saved_at` with nothing alphanumeric in it (an empty
+        // string, or only punctuation) must not leave the name starting
+        // with the hyphen that joins the stamp to the slug — the name would
+        // begin with `-` and read like a stray flag.
+        let base = report_file_name("---", "https://example.com/page");
+        assert!(base.starts_with("unknown-"), "got {base}");
+        assert!(base.ends_with("https___example.com_page"));
+        let base = report_file_name("", "https://example.com/page");
+        assert!(base.starts_with("unknown-"), "got {base}");
+        // A stamp with alphanumerics keeps the old shape.
+        let base = report_file_name("20261219120000", "https://example.com/page");
+        assert_eq!(base, "20261219120000-https___example.com_page");
     }
 
     #[test]

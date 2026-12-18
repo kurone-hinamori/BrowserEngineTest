@@ -266,8 +266,11 @@ pub fn check_subresource(
     kind: ResourceKind,
 ) -> SubresourceDecision {
     if !csp.allows(document_url, url, kind) {
+        // The reason text is logged (and can reach the report), so the URL
+        // inside it is masked before it is embedded.
         return SubresourceDecision::Block(format!(
-            "{url} is not allowed by this page's Content-Security-Policy ({})",
+            "{} is not allowed by this page's Content-Security-Policy ({})",
+            crate::diagnostics::mask_url(url),
             kind.csp_directive()
         ));
     }
@@ -276,7 +279,8 @@ pub fn check_subresource(
         MixedContent::Allowed => SubresourceDecision::Load(url.to_string()),
         MixedContent::Upgrade(secure) => SubresourceDecision::Load(secure),
         MixedContent::Blocked => SubresourceDecision::Block(format!(
-            "{url} is insecure content on a secure page and was blocked"
+            "{} is insecure content on a secure page and was blocked",
+            crate::diagnostics::mask_url(url)
         )),
     }
 }

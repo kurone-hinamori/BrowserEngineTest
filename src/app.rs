@@ -2014,7 +2014,10 @@ impl ArutoApp {
                     self.address_input = target.clone();
                     self.load_url_internal(&target, push_history);
                 }
-                None => log::warn!("no host to grant a certificate exception to in {target}"),
+                None => log::warn!(
+                    "no host to grant a certificate exception to in {}",
+                    crate::diagnostics::mask_url(&target)
+                ),
             }
             return;
         }
@@ -2103,7 +2106,7 @@ impl ArutoApp {
         if !self.may_navigate_to(&submission.url) {
             log::warn!(
                 "refused a form submission to the browser's own page: {}",
-                submission.url
+                crate::diagnostics::mask_url(&submission.url)
             );
             return;
         }
@@ -2118,7 +2121,7 @@ impl ArutoApp {
                 };
                 log::info!(
                     "POST {} ({} bytes of form data)",
-                    submission.url,
+                    crate::diagnostics::mask_url(&submission.url),
                     submission.body.len()
                 );
                 let post = PostBody {
@@ -2193,8 +2196,16 @@ impl ArutoApp {
                 return;
             }
             Err(e) => {
-                log::error!("Failed to fetch {}: {:?}", url, e);
-                let err_str = format!("{:?}", e);
+                // The URL is masked here once, for both the log and the text
+                // that ends up in the diagnostics report; the classification
+                // keywords below come from the error's source chain, not from
+                // the URL, so they survive the masking.
+                let err_str = crate::diagnostics::mask_error_text(&format!("{e:?}"));
+                log::error!(
+                    "Failed to fetch {}: {}",
+                    crate::diagnostics::mask_url(url),
+                    err_str
+                );
                 // An empty body is a distinct failure from a transport error:
                 // the server answered fine, it just sent nothing to render.
                 // Reporting it as "connection failed" would send the user
@@ -2376,7 +2387,11 @@ impl ArutoApp {
 
         // Log redirect if the final URL differs from the requested URL
         if final_url != url {
-            log::info!("Redirected: {} -> {}", url, final_url);
+            log::info!(
+                "Redirected: {} -> {}",
+                crate::diagnostics::mask_url(url),
+                crate::diagnostics::mask_url(&final_url)
+            );
         }
 
         // Update tab URL and history
@@ -2395,7 +2410,10 @@ impl ArutoApp {
         policies.extend(crate::network::security::meta_csp(&html));
         let csp = crate::network::security::Csp::parse(&policies);
         if !csp.is_empty() {
-            log::info!("{final_url} declares a Content-Security-Policy");
+            log::info!(
+                "{} declares a Content-Security-Policy",
+                crate::diagnostics::mask_url(&final_url)
+            );
         }
 
         // Fetch all CSS (inline + external stylesheets) concurrently. The
@@ -2405,7 +2423,10 @@ impl ArutoApp {
         let sources = crate::network::fetch_style_sources(&final_url, &html, &csp)
             .await
             .unwrap_or_else(|e| {
-                log::warn!("Failed to fetch external CSS: {:?}", e);
+                log::warn!(
+                    "Failed to fetch external CSS: {}",
+                    crate::diagnostics::mask_error_text(&format!("{e:?}"))
+                );
                 Vec::new()
             });
         let css = if sources.is_empty() {
@@ -2645,7 +2666,11 @@ impl ArutoApp {
         let fetched = match crate::network::fetch(url).await {
             Ok(fetched) => fetched,
             Err(error) => {
-                log::warn!("failed to fetch framed document {url}: {error:?}");
+                log::warn!(
+                    "failed to fetch framed document {}: {}",
+                    crate::diagnostics::mask_url(url),
+                    crate::diagnostics::mask_error_text(&format!("{error:?}"))
+                );
                 return None;
             }
         };
@@ -2720,16 +2745,29 @@ impl ArutoApp {
                         if let Ok(img) = image::load_from_memory(&bytes) {
                             let rgba = img.to_rgba8();
                             let (iw, ih) = rgba.dimensions();
-                            log::info!("Decoded image: {} ({}x{})", src, iw, ih);
+                            log::info!(
+                                "Decoded image: {} ({}x{})",
+                                crate::diagnostics::mask_url(&src),
+                                iw,
+                                ih
+                            );
                             Ok((src, rgba.into_raw(), iw, ih))
                         } else if let Ok(svg_str) = std::str::from_utf8(&bytes) {
                             if let Some((rgba, iw, ih)) =
                                 crate::render::render_svg_to_rgba(svg_str, req_w, req_h)
                             {
-                                log::info!("Rendered SVG: {} ({}x{})", src, iw, ih);
+                                log::info!(
+                                    "Rendered SVG: {} ({}x{})",
+                                    crate::diagnostics::mask_url(&src),
+                                    iw,
+                                    ih
+                                );
                                 Ok((src, rgba, iw, ih))
                             } else {
-                                log::warn!("Failed to render SVG: {}", src);
+                                log::warn!(
+                                    "Failed to render SVG: {}",
+                                    crate::diagnostics::mask_url(&src)
+                                );
                                 Err((src, req_w, req_h))
                             }
                         } else {
@@ -2737,7 +2775,11 @@ impl ArutoApp {
                         }
                     }
                     Err(e) => {
-                        log::warn!("image fetch failed: {src} ({e})");
+                        log::warn!(
+                            "image fetch failed: {} ({})",
+                            crate::diagnostics::mask_url(&src),
+                            crate::diagnostics::mask_error_text(&format!("{e}"))
+                        );
                         Err((src, req_w, req_h))
                     }
                 }
@@ -2885,18 +2927,29 @@ impl ArutoApp {
                 {
                     Ok(bytes) => bytes,
                     Err(e) => {
-                        log::warn!("failed to fetch web font {resolved}: {e}");
+                        log::warn!(
+                            "failed to fetch web font {}: {}",
+                            crate::diagnostics::mask_url(&resolved),
+                            crate::diagnostics::mask_error_text(&format!("{e}"))
+                        );
                         continue;
                     }
                 };
 
                 match font_data::to_sfnt(bytes) {
                     Ok(sfnt) => {
-                        log::info!("registered web font '{}' from {resolved}", face.family);
+                        log::info!(
+                            "registered web font '{}' from {}",
+                            face.family,
+                            crate::diagnostics::mask_url(&resolved)
+                        );
                         crate::render::text::register_web_font(&face.family, sfnt);
                         break;
                     }
-                    Err(e) => log::info!("web font {resolved} unusable: {e}"),
+                    Err(e) => log::info!(
+                        "web font {} unusable: {e}",
+                        crate::diagnostics::mask_url(&resolved)
+                    ),
                 }
             }
         }
@@ -4176,7 +4229,10 @@ impl ArutoApp {
         };
         if let RowKind::Bookmark { url } = row.kind {
             self.bookmarks.toggle(&url, "");
-            log::info!("removed the bookmark for {url}");
+            log::info!(
+                "removed the bookmark for {}",
+                crate::diagnostics::mask_url(&url)
+            );
             self.recompose();
         }
     }
@@ -4211,9 +4267,12 @@ impl ArutoApp {
         };
         let (url, title) = (tab.url.clone(), tab.title.clone());
         if self.bookmarks.toggle(&url, &title) {
-            log::info!("bookmarked {url}");
+            log::info!("bookmarked {}", crate::diagnostics::mask_url(&url));
         } else {
-            log::info!("removed the bookmark for {url}");
+            log::info!(
+                "removed the bookmark for {}",
+                crate::diagnostics::mask_url(&url)
+            );
         }
     }
 
@@ -4386,7 +4445,10 @@ impl ArutoApp {
 
         let mut changed = false;
         for wanted in bindings::take_requested() {
-            log::info!("opening WebSocket to {}", wanted.url);
+            log::info!(
+                "opening WebSocket to {}",
+                crate::diagnostics::mask_url(&wanted.url)
+            );
             self.sockets.open(wanted.id, &wanted.url, &runtime);
             changed = true;
         }
@@ -4470,7 +4532,11 @@ impl ArutoApp {
                 .clone()
                 .expect("the channel was just made or already held");
             for wanted in pending {
-                log::info!("XMLHttpRequest {} {}", wanted.method, wanted.url);
+                log::info!(
+                    "XMLHttpRequest {} {}",
+                    wanted.method,
+                    crate::diagnostics::mask_url(&wanted.url)
+                );
                 runtime.spawn(crate::js::xhr::perform(wanted, tx.clone()));
             }
             changed = true;
@@ -4514,7 +4580,11 @@ impl ArutoApp {
                 .clone()
                 .expect("the channel was just made or already held");
             for wanted in pending {
-                log::info!("fetch {} {}", wanted.method, wanted.url);
+                log::info!(
+                    "fetch {} {}",
+                    wanted.method,
+                    crate::diagnostics::mask_url(&wanted.url)
+                );
                 runtime.spawn(crate::js::fetch::perform(wanted, tx.clone()));
             }
             changed = true;
@@ -5036,7 +5106,10 @@ impl ApplicationHandler for ArutoApp {
             if self.renderer.is_some() {
                 if let Some(url) = self.start_url.take() {
                     self.load_url(&url);
-                    log::info!("Loaded startup URL from ARUTO_URL: {}", url);
+                    log::info!(
+                        "Loaded startup URL from ARUTO_URL: {}",
+                        crate::diagnostics::mask_url(&url)
+                    );
                 } else {
                     self.load_page(
                         r#"<html><body>
@@ -5496,7 +5569,7 @@ impl ApplicationHandler for ArutoApp {
                                         if let Some(submission) = form_to_submit {
                                             log::info!(
                                                 "Submitting page form to: {}",
-                                                submission.url
+                                                crate::diagnostics::mask_url(&submission.url)
                                             );
                                             self.submit_form(submission);
                                             return;
@@ -5530,14 +5603,15 @@ impl ApplicationHandler for ArutoApp {
                                         } else if let Some(target_url) = link_to_navigate {
                                             if !self.may_navigate_to(&target_url) {
                                                 log::warn!(
-                                                    "refused a link to the browser's own page: {target_url}"
+                                                    "refused a link to the browser's own page: {}",
+                                                    crate::diagnostics::mask_url(&target_url)
                                                 );
                                                 self.recompose();
                                                 return;
                                             }
                                             log::info!(
                                                 "Clicked link, navigating to: {}",
-                                                target_url
+                                                crate::diagnostics::mask_url(&target_url)
                                             );
                                             self.address_input = target_url.clone();
                                             self.load_url(&target_url);
@@ -6146,7 +6220,10 @@ impl ApplicationHandler for ArutoApp {
                         }
 
                         if let Some(submission) = submission {
-                            log::info!("Submitting page form to: {}", submission.url);
+                            log::info!(
+                                "Submitting page form to: {}",
+                                crate::diagnostics::mask_url(&submission.url)
+                            );
                             self.submit_form(submission);
                         } else if changed {
                             self.recompose();
@@ -7448,6 +7525,9 @@ mod tests {
             ),
             "the fallback report must explain why it is empty: {text}"
         );
+        // The report lives in the shared diagnostics folder; clean it up so
+        // the test does not leave a file behind for the next run to find.
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
@@ -7494,6 +7574,9 @@ mod tests {
             !text.contains("SECRET"),
             "the secret header value must be masked in the file: {text}"
         );
+        // The report lives in the shared diagnostics folder; clean it up so
+        // the test does not leave a file behind for the next run to find.
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
@@ -7540,10 +7623,11 @@ mod tests {
         let pending = take_pending();
         assert_eq!(pending.len(), 1, "Ctrl+S saves and raises one toast");
         assert_eq!(pending[0].title, "Diagnostics saved");
-        assert!(
-            std::path::Path::new(&pending[0].body).exists(),
-            "the saved file must exist"
-        );
+        let path = std::path::Path::new(&pending[0].body);
+        assert!(path.exists(), "the saved file must exist");
+        // The report lives in the shared diagnostics folder; clean it up so
+        // the test does not leave a file behind for the next run to find.
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
