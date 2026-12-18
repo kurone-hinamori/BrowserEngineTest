@@ -228,6 +228,64 @@ pub fn star(
     );
 }
 
+/// The save-diagnostics icon: a down arrow landing in an open tray.
+///
+/// The arrow-into-tray shape is the conventional "save" mark, and it reads as
+/// *putting something away* rather than as fetching from the network.
+pub fn save_diagnostics(
+    dest: &mut [u8],
+    dest_width: u32,
+    dest_height: u32,
+    x: f32,
+    y: f32,
+    size: f32,
+    color: [u8; 4],
+) {
+    let stroke = (size * 0.09).max(1.2);
+
+    // The arrow: a stem down the middle, then a triangular head whose tip
+    // stops just above the tray.
+    fill_shape(
+        dest,
+        dest_width,
+        dest_height,
+        x,
+        y,
+        size,
+        size,
+        color,
+        |px, py| {
+            let (px, py) = (px / size, py / size);
+            let width = stroke / size;
+            // Stem.
+            if near_segment(px, py, (0.5, 0.12), (0.5, 0.44), width) {
+                return true;
+            }
+            // Head: tip at (0.5, 0.62), base at y = 0.42, half-width 0.2.
+            py >= 0.42 && py <= 0.62 && (px - 0.5).abs() <= (0.62 - py)
+        },
+    );
+
+    // The tray: two sides and a floor, open at the top.
+    fill_shape(
+        dest,
+        dest_width,
+        dest_height,
+        x,
+        y,
+        size,
+        size,
+        color,
+        |px, py| {
+            let (px, py) = (px / size, py / size);
+            let width = stroke / size;
+            near_segment(px, py, (0.16, 0.68), (0.16, 0.88), width)
+                || near_segment(px, py, (0.84, 0.68), (0.84, 0.88), width)
+                || near_segment(px, py, (0.16, 0.88), (0.84, 0.88), width)
+        },
+    );
+}
+
 /// Which way a chevron points.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Direction {
@@ -318,6 +376,18 @@ mod tests {
             Direction::Right,
         );
         assert!(painted(&buffer) > 10, "the chevron should be visible");
+
+        let (mut buffer, w, h) = canvas();
+        save_diagnostics(
+            &mut buffer,
+            w,
+            h,
+            4.0,
+            4.0,
+            24.0,
+            [255, 255, 255, 255],
+        );
+        assert!(painted(&buffer) > 20, "the save-diagnostics icon should be visible");
     }
 
     #[test]

@@ -223,7 +223,7 @@ fn find_bar_geometry(win_w: u32) -> crate::layout::Rect {
 /// separately computed numbers before, which is how a button ends up not being
 /// where it looks like it is.
 fn address_bar_geometry(win_w: u32) -> (crate::layout::Rect, crate::layout::Rect) {
-    let nav_end = TAB_BAR_WIDTH as f32 + NAV_BUTTON_WIDTH * 3.0;
+    let nav_end = TAB_BAR_WIDTH as f32 + NAV_BUTTON_WIDTH * 4.0;
     let inner_height = ADDRESS_BAR_HEIGHT as f32 - ADDRESS_BOX_MARGIN * 2.0;
 
     let star = crate::layout::Rect::new(
@@ -327,6 +327,11 @@ pub struct ArutoApp {
     /// Whether the window has moved or resized since its geometry was last
     /// read. See [`Self::record_window_geometry`] for why the read waits.
     window_geometry_stale: bool,
+    /// Diagnostic reports captured per tab, keyed by tab id. A report holds
+    /// what the network actually served for the tab's current document, so a
+    /// blank or broken page can be diagnosed after the fact. The entry is
+    /// replaced on every navigation and dropped when its tab closes.
+    diagnostics: std::collections::HashMap<u32, crate::diagnostics::DiagnosticReport>,
 }
 
 /// When the app goes away, every page's scripts and callbacks go with it.
@@ -640,6 +645,7 @@ impl ArutoApp {
             collapsed_bookmark_folders: std::collections::HashSet::new(),
             bookmark_scroll: 0.0,
             hovered_bookmark_row: None,
+            diagnostics: std::collections::HashMap::new(),
             find_bar: FindBar::default(),
             window_geometry: crate::browser::window_state::WindowGeometry::load(),
             window_geometry_stale: false,
@@ -668,6 +674,8 @@ enum HitTestResult {
     ForwardButton,
     /// Clicked on Reload Button
     ReloadButton,
+    /// Clicked on Save Diagnostics Button
+    SaveDiagnosticsButton,
     /// Clicked on the thumb of one axis's scrollbar
     ScrollbarThumb(Axis),
     /// Clicked on the track of one axis's scrollbar
@@ -920,7 +928,7 @@ impl ArutoApp {
             a: 1.0,
         });
 
-        // Navigation buttons (Back, Forward, Reload)
+        // Navigation buttons (Back, Forward, Reload, Save diagnostics)
         let mut curr_x = TAB_BAR_WIDTH as f32;
 
         // Back button
@@ -958,6 +966,23 @@ impl ArutoApp {
         curr_x += NAV_BUTTON_WIDTH;
 
         // Reload button
+        rects.push(layout_to_clip(
+            curr_x,
+            0.0,
+            NAV_BUTTON_WIDTH,
+            ADDRESS_BAR_HEIGHT as f32,
+            window_width as f32,
+            window_height as f32,
+        ));
+        colors.push(ColorF {
+            r: 55.0 / 255.0,
+            g: 55.0 / 255.0,
+            b: 60.0 / 255.0,
+            a: 1.0,
+        });
+        curr_x += NAV_BUTTON_WIDTH;
+
+        // Save diagnostics button
         rects.push(layout_to_clip(
             curr_x,
             0.0,
@@ -1206,7 +1231,8 @@ impl ArutoApp {
             }
         }
 
-        // Navigation buttons (back, forward, reload), drawn as shapes.
+        // Navigation buttons (back, forward, reload, save diagnostics),
+        // drawn as shapes.
         //
         // They used to be typed as `◀ ▶ ↻`, which made each button's
         // appearance depend on the system font covering that character. On this
@@ -1254,6 +1280,19 @@ impl ArutoApp {
         }
 
         crate::render::icons::reload(
+            buffer,
+            win_w,
+            win_h,
+            curr_x + (NAV_BUTTON_WIDTH - icon_size) / 2.0,
+            icon_y,
+            icon_size,
+            enabled,
+        );
+        curr_x += NAV_BUTTON_WIDTH;
+
+        // Always enabled: a page can be blank or errored and still have a
+        // report worth saving, which is exactly when the button is needed.
+        crate::render::icons::save_diagnostics(
             buffer,
             win_w,
             win_h,
@@ -2097,6 +2136,11 @@ impl ArutoApp {
             renderer.window().request_redraw();
         }
 
+        // The tab this navigation will load into. The diagnostics report
+        // captured below is stored under its id, and the save button looks it
+        // up by the same id later.
+        let diag_tab = self.tab_manager.active_tab_id();
+
         // Fetch HTML
         let fetched = match &post {
             Some(post) => crate::network::post_form(url, &post.body, &post.referrer).await,
@@ -2116,6 +2160,25 @@ impl ArutoApp {
                 // must not be able to make.
                 self.mark_page_internal(true);
                 self.tab_manager.set_active_tab_loading(false);
+                // The fetch never completed, so there is no status, no body
+                // and no HTML to report — only where the navigation aimed and
+                // why it could not go there.
+                self.store_diagnostics(
+                    diag_tab,
+                    crate::diagnostics::DiagnosticReport {
+                        requested_url: url.to_string(),
+                        final_url: String::new(),
+                        status: 0,
+                        body_size: 0,
+                        headers: Vec::new(),
+                        html: String::new(),
+                        element_count: None,
+                        style_count: None,
+                        log_tail: Vec::new(),
+                        error: Some(format!("certificate error for {host}: {detail}")),
+                        saved_at: String::new(),
+                    },
+                );
                 return;
             }
             Err(e) => {
@@ -2269,9 +2332,33 @@ impl ArutoApp {
                     .await;
                 self.mark_page_internal(true);
                 self.tab_manager.set_active_tab_loading(false);
+                // Same as the certificate path: the answer never arrived as a
+                // document, so the report carries the requested URL and the
+                // error, and nothing else.
+                self.store_diagnostics(
+                    diag_tab,
+                    crate::diagnostics::DiagnosticReport {
+                        requested_url: url.to_string(),
+                        final_url: String::new(),
+                        status: 0,
+                        body_size: 0,
+                        headers: Vec::new(),
+                        html: String::new(),
+                        element_count: None,
+                        style_count: None,
+                        log_tail: Vec::new(),
+                        error: Some(err_str),
+                        saved_at: String::new(),
+                    },
+                );
                 return;
             }
         };
+
+        // What the diagnostics report needs from this answer is taken before
+        // the fields below are moved into the page pipeline.
+        let diag_status = fetch_result.status;
+        let diag_headers = fetch_result.headers;
 
         let final_url = fetch_result.final_url;
         let html = fetch_result.content;
@@ -2327,6 +2414,106 @@ impl ArutoApp {
             .await;
         self.mark_page_internal(false);
         self.tab_manager.set_active_tab_loading(false);
+
+        // The report for this navigation is kept for the save button: where
+        // the navigation aimed, where it ended up, what came back, and the
+        // document itself. Element and style counts are filled in at save
+        // time from the page that is now loaded.
+        self.store_diagnostics(
+            diag_tab,
+            crate::diagnostics::DiagnosticReport {
+                requested_url: url.to_string(),
+                final_url: final_url.clone(),
+                status: diag_status,
+                body_size: html.len(),
+                headers: diag_headers,
+                html: html.clone(),
+                element_count: None,
+                style_count: None,
+                log_tail: Vec::new(),
+                error: None,
+                saved_at: String::new(),
+            },
+        );
+    }
+
+    /// Keeps a navigation report under the tab it belongs to, so the save
+    /// button can find it later. Without an active tab the report is dropped:
+    /// there is no window to show its diagnostics in.
+    fn store_diagnostics(
+        &mut self,
+        tab: Option<crate::browser::tab::TabId>,
+        report: crate::diagnostics::DiagnosticReport,
+    ) {
+        if let Some(tab) = tab {
+            self.diagnostics.insert(tab.id(), report);
+        }
+    }
+
+    /// Writes the active tab's diagnostics to a file and shows where they
+    /// went.
+    ///
+    /// This works on pages that failed to render too: the report was captured
+    /// during navigation, so it holds what the server actually returned even
+    /// when parsing failed or the document came out blank. The element and
+    /// style counts, the log tail and the save time are read from the live
+    /// state now; a page that never loaded contributes no counts.
+    fn save_diagnostics_for_active_tab(&mut self) {
+        use crate::browser::notifications::{Notification, raise};
+
+        let mut report = self
+            .tab_manager
+            .active_tab_id()
+            .and_then(|id| self.diagnostics.get(&id.id()).cloned())
+            .unwrap_or_else(|| crate::diagnostics::DiagnosticReport {
+                requested_url: self.address_input.clone(),
+                final_url: String::new(),
+                status: 0,
+                body_size: 0,
+                headers: Vec::new(),
+                html: String::new(),
+                element_count: None,
+                style_count: None,
+                log_tail: Vec::new(),
+                error: Some(
+                    "No navigation was captured for this tab; nothing was \
+                     fetched for the current address."
+                        .to_string(),
+                ),
+                saved_at: String::new(),
+            });
+
+        report.saved_at = crate::diagnostics::utc_timestamp();
+        report.log_tail = crate::diagnostics::log_tail();
+        if let Some(page) = self.tab_manager.get_active_tab_page() {
+            let nodes = page.arena.nodes.borrow();
+            report.element_count = Some(nodes.iter().filter(|n| n.is_element()).count());
+            report.style_count = Some(
+                nodes
+                    .iter()
+                    .filter(|n| n.tag_name().map(|t| t.as_ref() == "style").unwrap_or(false))
+                    .count(),
+            );
+        }
+
+        match crate::diagnostics::save_report(&report) {
+            Ok(path) => {
+                log::info!("Diagnostics saved to {}", path.display());
+                raise(Notification {
+                    title: "Diagnostics saved".to_string(),
+                    body: path.display().to_string(),
+                    origin: "aruto".to_string(),
+                });
+            }
+            Err(err) => {
+                log::error!("Failed to save diagnostics: {}", err);
+                raise(Notification {
+                    title: "Failed to save diagnostics".to_string(),
+                    body: err.to_string(),
+                    origin: "aruto".to_string(),
+                });
+            }
+        }
     }
 
     /// Download and register the fonts a page's `@font-face` rules declare.
@@ -3380,6 +3567,11 @@ impl ArutoApp {
                     return HitTestResult::ReloadButton;
                 }
                 curr_x += NAV_BUTTON_WIDTH;
+                // Save diagnostics button
+                if x >= curr_x && x < curr_x + NAV_BUTTON_WIDTH {
+                    return HitTestResult::SaveDiagnosticsButton;
+                }
+                curr_x += NAV_BUTTON_WIDTH;
                 // Bookmark star, then the address bar input box
                 let (_, star) = address_bar_geometry(win_w);
                 if x >= star.x {
@@ -3541,6 +3733,9 @@ impl ArutoApp {
             crate::js::dom::set_page_url("");
         }
         self.tab_manager.close_tab(tab_id);
+        // Tab ids are never reused, so dropping this tab's diagnostics here
+        // cannot remove a later tab's report.
+        self.diagnostics.remove(&tab_id.id());
         if self.tab_manager.active_tab_id().is_none() {
             let new_id = self.tab_manager.create_tab();
             self.tab_manager.activate_tab(new_id);
@@ -5026,6 +5221,10 @@ impl ApplicationHandler for ArutoApp {
                                     self.is_address_focused = false;
                                     self.reload_active_tab();
                                 }
+                                HitTestResult::SaveDiagnosticsButton => {
+                                    self.is_address_focused = false;
+                                    self.save_diagnostics_for_active_tab();
+                                }
                                 HitTestResult::TabButton(tab_id) => {
                                     // Switching to another tab hands the window
                                     // thread to that tab's document: the current
@@ -5681,6 +5880,11 @@ impl ApplicationHandler for ArutoApp {
                             PhysicalKey::Code(KeyCode::KeyR) => {
                                 // Ctrl+R: Reload active Tab
                                 self.reload_active_tab();
+                            }
+                            PhysicalKey::Code(KeyCode::KeyS) => {
+                                // Ctrl+S: Save diagnostics for the active tab.
+                                self.is_address_focused = false;
+                                self.save_diagnostics_for_active_tab();
                             }
                             PhysicalKey::Code(KeyCode::KeyL) => {
                                 // Ctrl+L: Focus address bar

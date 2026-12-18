@@ -43,6 +43,10 @@ pub enum NetworkError {
 /// Max number of external stylesheets to fetch per page.
 const MAX_EXTERNAL_SHEETS: usize = 50;
 
+/// A body smaller than this (bytes) is too small to hold a real document,
+/// so a fetch that small is warned about even when the status looks fine.
+const TINY_BODY_WARN_BYTES: usize = 512;
+
 /// Maximum nesting depth for @import resolution to prevent infinite recursion.
 const MAX_IMPORT_DEPTH: usize = 10;
 
@@ -68,6 +72,15 @@ pub struct FetchResult {
     /// The `Content-Security-Policy` headers the document was served with.
     /// A document may send several, and all of them apply.
     pub csp: Vec<String>,
+    /// The HTTP status the final response came with.
+    pub status: u16,
+    /// Every response header, name and value, in the order they arrived.
+    ///
+    /// Cookie-bearing headers (`Cookie`, `Set-Cookie`) are kept here in full;
+    /// anything that writes them to a report must redact their values first
+    /// (see [`crate::diagnostics::redact_headers`]), so raw session values
+    /// never reach disk.
+    pub headers: Vec<(String, String)>,
 }
 
 /// Decode a response body the way a browser does.
@@ -348,15 +361,48 @@ async fn into_fetch_result(response: reqwest::Response) -> Result<FetchResult, N
         .map(|v| v.to_string())
         .collect();
 
+    // Every response header, for diagnostics. Collected before the body is
+    // consumed; values are redacted at render time, not here, so the
+    // in-memory value stays intact for anything that needs it.
+    let headers: Vec<(String, String)> = response
+        .headers()
+        .iter()
+        .map(|(name, value)| {
+            (
+                name.as_str().to_string(),
+                String::from_utf8_lossy(value.as_bytes()).into_owned(),
+            )
+        })
+        .collect();
+
     // Take the raw bytes rather than `Response::text()`: the encoding may only
     // be declared in a `<meta>` tag, which reqwest does not look at.
     let bytes = response.bytes().await?;
     let (content, encoding) = decode_body(&bytes, content_type.as_deref());
 
+    // What came back, on the record: status and body size for every fetch,
+    // so a blank page can be told apart from a stub by the log alone.
+    log::info!(
+        "{final_url} answered HTTP {} with {} body bytes",
+        status.as_u16(),
+        bytes.len()
+    );
+
     if content.trim().is_empty() {
         let detail = empty_response_detail(&final_url, status.as_u16(), waf_challenge.as_deref());
         log::warn!("{detail}");
         return Err(NetworkError::EmptyResponse(detail));
+    }
+
+    // A body this small cannot hold a real document: whatever the status
+    // says, the server sent a stub, and the page will look blank.
+    if bytes.len() < TINY_BODY_WARN_BYTES {
+        log::warn!(
+            "{final_url} answered HTTP {} with only {} body bytes \
+             (under {TINY_BODY_WARN_BYTES}): too small for a real page",
+            status.as_u16(),
+            bytes.len()
+        );
     }
 
     if !status.is_success() {
@@ -371,6 +417,8 @@ async fn into_fetch_result(response: reqwest::Response) -> Result<FetchResult, N
         final_url,
         encoding,
         csp,
+        status: status.as_u16(),
+        headers,
     })
 }
 
@@ -625,6 +673,28 @@ fn browser_default_headers() -> reqwest::header::HeaderMap {
 /// How many redirects to follow before giving up.
 pub const MAX_REDIRECTS: usize = 10;
 
+/// A redirect policy that logs every hop, then behaves exactly like
+/// [`reqwest::redirect::Policy::limited`].
+///
+/// reqwest only exposes the final URL of a redirect chain, so without this
+/// the path a load took — which for a bot check is often the whole story —
+/// would be invisible after the fact. Each hop is logged as it happens, and
+/// the diagnostics report carries the tail of the log, so the full path ends
+/// up in the saved report.
+fn logging_redirect_policy() -> reqwest::redirect::Policy {
+    let limited = reqwest::redirect::Policy::limited(MAX_REDIRECTS);
+    reqwest::redirect::Policy::custom(move |attempt| {
+        let from = attempt.previous().last().map_or("", |url| url.as_str());
+        log::info!(
+            "redirect hop: {} -> {} (HTTP {})",
+            from,
+            attempt.url().as_str(),
+            attempt.status().as_u16()
+        );
+        limited.redirect(attempt)
+    })
+}
+
 /// The cookie jar shared by every request.
 ///
 /// Cookies belong to an origin, not to a tab, so one jar for the process is
@@ -662,7 +732,7 @@ static HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
         .user_agent(USER_AGENT)
         .default_headers(browser_default_headers())
         .cookie_provider(COOKIE_JAR.clone())
-        .redirect(reqwest::redirect::Policy::limited(MAX_REDIRECTS))
+        .redirect(logging_redirect_policy())
         .build()
         .expect("Failed to build global HTTP client")
 });
@@ -683,7 +753,7 @@ static INSECURE_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
         .user_agent(USER_AGENT)
         .default_headers(browser_default_headers())
         .cookie_provider(COOKIE_JAR.clone())
-        .redirect(reqwest::redirect::Policy::limited(MAX_REDIRECTS))
+        .redirect(logging_redirect_policy())
         .danger_accept_invalid_certs(true)
         .build()
         .expect("Failed to build the certificate-exception HTTP client")
@@ -716,7 +786,7 @@ static ANON_HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder()
         .user_agent(USER_AGENT)
         .default_headers(browser_default_headers())
-        .redirect(reqwest::redirect::Policy::limited(MAX_REDIRECTS))
+        .redirect(logging_redirect_policy())
         .build()
         .expect("Failed to build the anonymous HTTP client")
 });
@@ -728,7 +798,7 @@ static ANON_INSECURE_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder()
         .user_agent(USER_AGENT)
         .default_headers(browser_default_headers())
-        .redirect(reqwest::redirect::Policy::limited(MAX_REDIRECTS))
+        .redirect(logging_redirect_policy())
         .danger_accept_invalid_certs(true)
         .build()
         .expect("Failed to build the certificate-exception anonymous HTTP client")
@@ -1959,9 +2029,13 @@ mod tests {
             final_url: "https://example.com".to_string(),
             encoding: "UTF-8",
             csp: Vec::new(),
+            status: 200,
+            headers: vec![("content-type".to_string(), "text/html".to_string())],
         };
         assert_eq!(fr.content, "hello");
         assert_eq!(fr.final_url, "https://example.com");
+        assert_eq!(fr.status, 200);
+        assert_eq!(fr.headers, vec![("content-type".to_string(), "text/html".to_string())]);
     }
 
     #[test]
