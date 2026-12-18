@@ -17,6 +17,7 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
+use url::Url;
 
 /// How many log lines the ring buffer keeps for a report.
 const LOG_TAIL_LINES: usize = 2000;
@@ -39,7 +40,7 @@ pub struct DiagnosticReport {
     pub status: u16,
     /// Size of the response body in bytes.
     pub body_size: usize,
-    /// Response headers as received; cookie values are masked when the
+    /// Response headers as received; secret values are masked when the
     /// report is rendered (see [`redact_headers`]), never stored masked.
     pub headers: Vec<(String, String)>,
     /// The fetched HTML, exactly as decoded.
@@ -56,15 +57,24 @@ pub struct DiagnosticReport {
     pub saved_at: String,
 }
 
-/// Headers whose values must never leave the machine.
-const SECRET_HEADERS: [&str; 2] = ["cookie", "set-cookie"];
+/// Headers whose values must never leave the machine. `authorization` and
+/// the proxy variants carry credentials on every request, not only at
+/// login; `cookie2`/`set-cookie2` are the same cookies under legacy names.
+const SECRET_HEADERS: [&str; 6] = [
+    "cookie",
+    "set-cookie",
+    "cookie2",
+    "set-cookie2",
+    "authorization",
+    "proxy-authorization",
+];
 
-/// Copy `headers` with cookie values masked.
+/// Copy `headers` with secret values masked.
 ///
-/// Cookie headers carry session tokens; a diagnostics file is meant to be
-/// shared for debugging, so their values are replaced with `<redacted>`.
-/// Everything else — including the bot-check headers that explain a blank
-/// page — passes through unchanged.
+/// Cookie and credential headers carry session tokens; a diagnostics file
+/// is meant to be shared for debugging, so their values are replaced with
+/// `<redacted>`. Everything else — including the bot-check headers that
+/// explain a blank page — passes through unchanged.
 pub fn redact_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
     headers
         .iter()
@@ -80,21 +90,23 @@ pub fn redact_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
 
 /// Render a report as the text file saved to disk.
 ///
-/// Cookie header values are masked here, at render time, so the file can
-/// never carry a session token no matter what the caller stored.
+/// Secret header values are masked here, at render time, so the file can
+/// never carry a session token no matter what the caller stored. The same
+/// goes for URL userinfo and query values via [`mask_url`]: a session token
+/// in a query string would otherwise be written to disk in plain text.
 pub fn render_report(report: &DiagnosticReport) -> String {
     let headers = redact_headers(&report.headers);
     let mut out = String::new();
     let _ = writeln!(out, "aruto diagnostics report");
     let _ = writeln!(out, "saved_at: {}", report.saved_at);
-    let _ = writeln!(out, "requested_url: {}", report.requested_url);
+    let _ = writeln!(out, "requested_url: {}", mask_url(&report.requested_url));
     let _ = writeln!(
         out,
         "final_url: {}",
         if report.final_url.is_empty() {
-            "(unknown)"
+            "(unknown)".to_string()
         } else {
-            &report.final_url
+            mask_url(&report.final_url)
         }
     );
     let _ = writeln!(
@@ -139,6 +151,12 @@ pub fn render_report(report: &DiagnosticReport) -> String {
     }
     let _ = writeln!(out);
     let _ = writeln!(out, "--- log tail (most recent last) ---");
+    let _ = writeln!(
+        out,
+        "(note: the log covers every tab of this process, not just this \
+         page — log lines carry no tab attribution, so per-tab splitting \
+         would mean tagging every log call site)"
+    );
     if report.log_tail.is_empty() {
         let _ = writeln!(out, "(empty)");
     } else {
@@ -167,22 +185,71 @@ pub fn diagnostics_dir() -> std::io::Result<PathBuf> {
 ///
 /// The file name carries a UTC timestamp and a sanitised slug of the URL so
 /// repeated captures of different pages (or the same page) do not overwrite
-/// each other.
+/// each other. Two saves in the same second would still collide on that
+/// name, so the file is created with `create_new` and a `-2`, `-3`, …
+/// suffix on collision: a save never replaces an earlier one.
 pub fn save_report(report: &DiagnosticReport) -> std::io::Result<PathBuf> {
     let dir = diagnostics_dir()?;
-    let name = format!(
-        "{}-{}.txt",
-        report.saved_at.replace([':', '-'], ""),
-        url_slug(&report.requested_url)
-    );
-    let path = dir.join(name);
-    std::fs::write(&path, render_report(report))?;
-    Ok(path)
+    // The stamp comes from `saved_at`, which a caller builds; keep only
+    // alphanumerics so nothing but digits can ever reach the path, no
+    // matter what the caller put in it.
+    let stamp: String = report
+        .saved_at
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    let base = format!("{}-{}", stamp, url_slug(&report.requested_url));
+    for attempt in 0.. {
+        let name = if attempt == 0 {
+            format!("{base}.txt")
+        } else {
+            format!("{base}-{}.txt", attempt + 1)
+        };
+        let path = dir.join(name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                use std::io::Write as _;
+                file.write_all(render_report(report).as_bytes())?;
+                return Ok(path);
+            }
+            // Somebody already saved under this exact name this second:
+            // take the next suffix instead of overwriting.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!("create_new only fails with AlreadyExists or a real error")
 }
 
 /// A file-name-safe slug of a URL, short enough to keep names readable.
+///
+/// The query string and the authority's userinfo never reach the file name:
+/// query values can carry session tokens and userinfo carries credentials,
+/// and a file name is as shareable as the report itself. Scheme, host and
+/// path stay, so the name still says which page it is.
 fn url_slug(url: &str) -> String {
-    let cleaned: String = url
+    let without_fragment = url.split('#').next().unwrap_or(url);
+    let without_query = without_fragment
+        .split('?')
+        .next()
+        .unwrap_or(without_fragment);
+    let without_userinfo = match without_query.find("://") {
+        Some(scheme_end) => {
+            let (scheme, rest) = without_query.split_at(scheme_end + 3);
+            let path_start = rest.find(['/', '\\']).unwrap_or(rest.len());
+            let (authority, path) = rest.split_at(path_start);
+            match authority.rsplit_once('@') {
+                Some((_, host)) => format!("{scheme}{host}{path}"),
+                None => without_query.to_string(),
+            }
+        }
+        None => without_query.to_string(),
+    };
+    let cleaned: String = without_userinfo
         .chars()
         .map(|ch| {
             if ch.is_control() || "\\/:*?\"<>|".contains(ch) {
@@ -234,6 +301,71 @@ fn civil_from_days(z: i64) -> (i64, u64, u64) {
     let d = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
     let m = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
     (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// A copy of `url` with its secret-bearing parts masked: the userinfo
+/// (`user:password@`) becomes `***@`, and every query *value* becomes `***`
+/// while the keys stay visible. Used for everything that reaches the log or
+/// the saved report — a session token in a query string or a credential in
+/// the authority would otherwise be written to disk in plain text. The
+/// in-memory report keeps the raw URL; masking happens at render time.
+pub fn mask_url(url: &str) -> String {
+    let Ok(mut parsed) = url.parse::<Url>() else {
+        // Not a parseable URL: mask anything that looks like userinfo or a
+        // query rather than writing the input through untouched.
+        return unparseable_url_masked(url);
+    };
+    let had_userinfo = !parsed.username().is_empty() || parsed.password().is_some();
+    if had_userinfo {
+        parsed.set_password(None).ok();
+        parsed.set_username("***").ok();
+    }
+    if parsed.query().is_some() {
+        let keys: Vec<String> = parsed
+            .query_pairs()
+            .map(|(k, _)| k.into_owned())
+        .collect();
+        // Keep the keys, replace every value. `set_query` re-encodes, and
+        // `*` is outside the query percent-encode set, so `***` survives.
+        let masked_query: String = keys
+            .into_iter()
+            .map(|key| format!("{key}=***"))
+            .collect::<Vec<_>>()
+            .join("&");
+        parsed.set_query(Some(&masked_query));
+    }
+    // The fragment never reaches the server; dropping it keeps the masked
+    // URL the same shape as what was actually fetched (and matches what
+    // [`unparseable_url_masked`] does).
+    parsed.set_fragment(None);
+    parsed.into()
+}
+
+/// Mask a URL the `url` crate could not parse, best-effort: everything
+/// after a `@` up to the first `/`, `?` or `#` is userinfo, and the whole
+/// query string is replaced rather than half-masked.
+fn unparseable_url_masked(url: &str) -> String {
+    let no_fragment = url.split('#').next().unwrap_or(url);
+    let (before_query, had_query) = match no_fragment.split_once('?') {
+        Some((b, _)) => (b, true),
+        None => (no_fragment, false),
+    };
+    let scheme_sep = before_query.find("://");
+    let (prefix, rest) = match scheme_sep {
+        Some(i) => (&before_query[..i + 3], &before_query[i + 3..]),
+        None => ("", before_query),
+    };
+    let path_start = rest.find(['/', '?']).unwrap_or(rest.len());
+    let (authority, path) = rest.split_at(path_start);
+    let masked_authority = match authority.rsplit_once('@') {
+        Some((_, host)) => format!("***@{host}"),
+        None => authority.to_string(),
+    };
+    let mut out = format!("{prefix}{masked_authority}{path}");
+    if had_query {
+        out.push_str("?***");
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -299,6 +431,10 @@ pub fn init_logger() {
 }
 
 /// The most recent log lines, oldest first.
+///
+/// The ring is process-wide, not per tab: log lines carry no tab
+/// attribution, and tagging every call site would touch the whole codebase
+/// for little gain. `render_report` says this in the saved file.
 pub fn log_tail() -> Vec<String> {
     let mut guard = LOG_RING.lock().unwrap_or_else(|e| e.into_inner());
     let ring = guard.get_or_insert_with(VecDeque::new);
@@ -357,8 +493,9 @@ mod tests {
     fn render_report_contains_every_section() {
         let report = sample_report();
         let text = render_report(&report);
-        assert!(text.contains("requested_url: https://example.com/page?a=1"));
-        assert!(text.contains("final_url: https://example.com/page?a=1"));
+        // Query keys stay, query values are masked (see [`mask_url`]).
+        assert!(text.contains("requested_url: https://example.com/page?a=***"));
+        assert!(text.contains("final_url: https://example.com/page?a=***"));
         assert!(text.contains("status: 403"));
         assert!(text.contains("body_size: 1234 bytes"));
         assert!(text.contains("Content-Type: text/html"));
@@ -369,6 +506,10 @@ mod tests {
         assert!(text.contains("<html><body>stub</body></html>"));
         // The raw cookie values must not appear anywhere in the file.
         assert!(!text.contains("SECRET"));
+        // Nor the raw query value.
+        assert!(!text.contains("a=1"));
+        // The log-tail section says the ring covers every tab.
+        assert!(text.contains("(note: the log covers every tab"));
     }
 
     #[test]
@@ -388,24 +529,38 @@ mod tests {
         assert!(text.contains("styles: parse failed"));
         assert!(text.contains("error: ERR_CONNECTION_RESET: connection reset"));
         assert!(text.contains("--- response headers ---\n(none)"));
-        assert!(text.contains("--- log tail (most recent last) ---\n(empty)"));
+        // The log-tail header is followed by the every-tab note (finding
+        // 7b), then the empty marker.
+        assert!(text.contains("--- log tail (most recent last) ---\n(note:"));
+        assert!(text.contains("call site)\n(empty)\n"));
     }
 
     #[test]
     fn url_slug_is_filesystem_safe() {
-        // `:` `/` `?` and friends are illegal in Windows file names, so they
+        // `:` `/` and friends are illegal in Windows file names, so they
         // become underscores; the rest of the URL stays readable. `://` is
-        // three characters, hence three underscores.
-        assert_eq!(
-            url_slug("https://example.com/a?b=c"),
-            "https___example.com_a_b=c"
-        );
+        // three characters, hence three underscores. The query never reaches
+        // the name at all (finding 2), so `?b=c` is gone, not just escaped.
+        assert_eq!(url_slug("https://example.com/a?b=c"), "https___example.com_a");
         assert_eq!(url_slug(""), "page");
         // Characters a filesystem refuses go to underscores, and the slug is
         // capped so names stay readable.
         let slug = url_slug("https://example.com/<bad>:name|with*stuff");
         assert!(!slug.contains(['<', '>', ':', '"', '/', '\\', '|', '?', '*']));
         assert!(url_slug(&"x".repeat(200)).chars().count() <= 60);
+    }
+
+    #[test]
+    fn url_slug_drops_userinfo_query_and_fragment() {
+        // A file name is as shareable as the report itself, so credentials
+        // and query values must not survive into it (finding 2).
+        let slug = url_slug("https://user:pass@example.com/a?secret=1#frag");
+        assert!(!slug.contains("user"));
+        assert!(!slug.contains("pass"));
+        assert!(!slug.contains("secret"));
+        assert!(!slug.contains("frag"));
+        assert!(!slug.contains('@'));
+        assert_eq!(slug, "https___example.com_a");
     }
 
     #[test]
@@ -434,18 +589,164 @@ mod tests {
     }
 
     #[test]
+    fn mask_url_masks_userinfo_and_query_values() {
+        // Finding 2: credentials and query values must not reach the report
+        // or the log; the shape (host, path, query keys) stays visible.
+        let masked = mask_url("https://user:pass@example.com/p?q=secret&page=2");
+        assert_eq!(masked, "https://***@example.com/p?q=***&page=***");
+        assert!(!masked.contains("user"));
+        assert!(!masked.contains("pass"));
+        assert!(!masked.contains("secret"));
+        // A URL with only a username, and one with no query at all.
+        assert_eq!(
+            mask_url("https://token@example.com/x"),
+            "https://***@example.com/x"
+        );
+        assert_eq!(
+            mask_url("https://example.com/x"),
+            "https://example.com/x"
+        );
+        // The fragment never reaches the server; it is dropped, not masked.
+        assert!(!mask_url("https://example.com/p#frag").contains("frag"));
+    }
+
+    #[test]
+    fn mask_url_keeps_unparseable_urls_safe() {
+        // A URL the parser refuses still must not leak its secrets: the
+        // fallback masks userinfo and replaces the whole query.
+        let masked = mask_url("https://user:pass@bad host/x?token=secret");
+        assert!(!masked.contains("user"));
+        assert!(!masked.contains("pass"));
+        assert!(!masked.contains("secret"));
+        assert!(masked.contains("***"));
+        // Odd inputs do not panic.
+        let _ = mask_url("");
+        let _ = mask_url("???");
+    }
+
+    #[test]
+    fn render_report_redacts_every_secret_header() {
+        // Finding 7a: the legacy cookie names and the authorization headers
+        // carry secrets too, and must be masked like `cookie`/`set-cookie`.
+        let report = DiagnosticReport {
+            headers: vec![
+                ("Cookie".to_string(), "SECRET".to_string()),
+                ("Set-Cookie".to_string(), "SECRET".to_string()),
+                ("Cookie2".to_string(), "SECRET2".to_string()),
+                ("Set-Cookie2".to_string(), "SECRET3".to_string()),
+                ("Authorization".to_string(), "SECRET4".to_string()),
+                ("Proxy-Authorization".to_string(), "SECRET5".to_string()),
+                ("Content-Type".to_string(), "text/html".to_string()),
+            ],
+            ..sample_report()
+        };
+        let text = render_report(&report);
+        for secret in ["SECRET", "SECRET2", "SECRET3", "SECRET4", "SECRET5"] {
+            assert!(!text.contains(secret), "{secret} leaked into the report");
+        }
+        assert_eq!(text.matches("<redacted>").count(), 6);
+        // Non-secret headers still pass through.
+        assert!(text.contains("Content-Type: text/html"));
+    }
+
+    #[test]
+    fn log_ring_trims_to_the_tail_limit() {
+        // Finding 7b: the ring keeps at most LOG_TAIL_LINES lines, oldest
+        // dropped first, so a long session cannot grow the report forever.
+        struct NullLogger;
+        impl log::Log for NullLogger {
+            fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+                true
+            }
+            fn log(&self, _: &log::Record<'_>) {}
+            fn flush(&self) {}
+        }
+        let tee = TeeLogger {
+            inner: Box::new(NullLogger),
+        };
+        let record = log::Record::builder()
+            .args(format_args!("trim-test line"))
+            .level(log::Level::Info)
+            .target("aruto")
+            .build();
+        for _ in 0..(LOG_TAIL_LINES + 50) {
+            log::Log::log(&tee, &record);
+        }
+        let tail = log_tail();
+        assert_eq!(tail.len(), LOG_TAIL_LINES);
+        // Leave the ring empty so other tests see a clean process state.
+        LOG_RING.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+
+    #[test]
     fn save_report_writes_a_readable_file() {
         let report = sample_report();
         let path = save_report(&report).expect("save into the diagnostics folder");
         assert!(path.starts_with(std::env::temp_dir()));
-        assert_eq!(
-            path.file_name().unwrap().to_string_lossy(),
-            "20261219120000-https___example.com_page_a=1.txt"
-        );
+        // The name is the sanitised stamp plus the URL slug: query values
+        // are excluded from the slug (finding 2), so no `=` or `?` can
+        // appear. A leftover file from an earlier run may have pushed this
+        // save to a `-2` suffix, so match the stem, not the exact name.
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        assert!(name.starts_with("20261219120000-https___example.com_page"));
+        assert!(name.ends_with(".txt"));
+        assert!(!name.contains('=') && !name.contains('?'));
         let text = std::fs::read_to_string(&path).expect("read the saved report");
-        assert!(text.contains("requested_url: https://example.com/page?a=1"));
+        assert!(text.contains("requested_url: https://example.com/page?a=***"));
         assert!(text.contains("Cookie: <redacted>"));
         assert!(!text.contains("SECRET"));
+        assert!(!text.contains("a=1"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn save_report_never_overwrites_two_saves_in_one_second() {
+        // Finding 1: two saves that land in the same second must not replace
+        // each other. A stamp unique to this test keeps it independent of
+        // the other save tests running in parallel.
+        let mut report = sample_report();
+        report.saved_at = "20250101-000000".to_string();
+        let first = save_report(&report).expect("first save");
+        let second = save_report(&report).expect("second save, same second");
+        assert_ne!(first, second);
+        assert!(first.exists(), "the first save must survive");
+        assert!(second.exists());
+        let stem = first
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .trim_end_matches(".txt")
+            .to_string();
+        assert_eq!(
+            second.file_name().unwrap().to_string_lossy(),
+            format!("{stem}-2.txt")
+        );
+        // A third save takes `-3`; the first two files are untouched.
+        let third = save_report(&report).expect("third save, same second");
+        assert_eq!(
+            third.file_name().unwrap().to_string_lossy(),
+            format!("{stem}-3.txt")
+        );
+        let _ = std::fs::remove_file(&first);
+        let _ = std::fs::remove_file(&second);
+        let _ = std::fs::remove_file(&third);
+    }
+
+    #[test]
+    fn save_report_sanitizes_a_hostile_timestamp() {
+        // Finding 3: `saved_at` is built by the caller, so it could carry
+        // path separators. Only alphanumerics may reach the file name.
+        let mut report = sample_report();
+        report.saved_at = "2026-12-19T12:00:00/../../evil:name".to_string();
+        let path = save_report(&report).expect("save with a hostile stamp");
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        assert!(
+            name.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_')),
+            "unsafe characters in {name}"
+        );
+        assert!(!name.contains(".."));
+        assert!(path.starts_with(std::env::temp_dir()));
         let _ = std::fs::remove_file(&path);
     }
 

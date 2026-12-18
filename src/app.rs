@@ -2032,6 +2032,12 @@ impl ArutoApp {
             self.address_input = BOOKMARKS_URL.to_string();
             self.load_page(&html, "");
             self.mark_page_internal(true);
+            // This page was built locally, not fetched, so any report still
+            // held for the tab describes the *previous* page. Drop it: a save
+            // from here must not write those stale diagnostics.
+            if let Some(id) = self.tab_manager.active_tab_id() {
+                self.diagnostics.remove(&id.id());
+            }
             return;
         }
 
@@ -2054,6 +2060,11 @@ impl ArutoApp {
             self.address_input = COOKIES_URL.to_string();
             self.load_page(&html, "");
             self.mark_page_internal(true);
+            // Same as the bookmarks page: built locally, so drop any report
+            // from the previous page rather than let a save write it.
+            if let Some(id) = self.tab_manager.active_tab_id() {
+                self.diagnostics.remove(&id.id());
+            }
             return;
         }
 
@@ -2448,6 +2459,23 @@ impl ArutoApp {
         if let Some(tab) = tab {
             self.diagnostics.insert(tab.id(), report);
         }
+    }
+
+    /// The Ctrl+S chord: save the active tab's diagnostics.
+    ///
+    /// Ctrl+Shift+S is a different chord and is deliberately not treated as a
+    /// save here, so the handler returns early while Shift is held. Releasing
+    /// the address-bar focus and recomposing first makes the save button and
+    /// address bar repaint to match the new focus state; without the
+    /// recompose the window keeps showing the stale focus until the next
+    /// unrelated redraw.
+    fn on_key_s_chord(&mut self) {
+        if self.shift_pressed {
+            return;
+        }
+        self.is_address_focused = false;
+        self.recompose();
+        self.save_diagnostics_for_active_tab();
     }
 
     /// Writes the active tab's diagnostics to a file and shows where they
@@ -4746,8 +4774,18 @@ impl ArutoApp {
                 win_w,
                 win_h,
             );
-            text_renderer.rasterize_to_bitmap(
+            // The body is usually the full save path, which is far wider than
+            // the toast. Keep its end (the filename) and ellipsize the head so
+            // the informative part stays on screen; a body that already fits
+            // comes back unchanged.
+            let body = fit_label_from_end(
+                text_renderer,
                 &toast.notification.body,
+                12.0,
+                box_.width - 24.0,
+            );
+            text_renderer.rasterize_to_bitmap(
+                &body,
                 12.0,
                 "sans-serif",
                 [0.75, 0.76, 0.78, fade],
@@ -5883,8 +5921,7 @@ impl ApplicationHandler for ArutoApp {
                             }
                             PhysicalKey::Code(KeyCode::KeyS) => {
                                 // Ctrl+S: Save diagnostics for the active tab.
-                                self.is_address_focused = false;
-                                self.save_diagnostics_for_active_tab();
+                                self.on_key_s_chord();
                             }
                             PhysicalKey::Code(KeyCode::KeyL) => {
                                 // Ctrl+L: Focus address bar
@@ -7327,5 +7364,209 @@ mod tests {
         let empty = page_with_form(r#"<div><input name="q" value=""></div>"#, "  ");
         let input = first_input_of(&empty);
         assert!(form_submission_for(&empty, input, None).is_none());
+    }
+
+    /// An empty report, for tests that only need *something* stored under a
+    /// tab id (the save path reads the real fields; these tests check which
+    /// report is stored, not what it says).
+    fn blank_report() -> crate::diagnostics::DiagnosticReport {
+        crate::diagnostics::DiagnosticReport {
+            requested_url: String::new(),
+            final_url: String::new(),
+            status: 0,
+            body_size: 0,
+            headers: Vec::new(),
+            html: String::new(),
+            element_count: None,
+            style_count: None,
+            log_tail: Vec::new(),
+            error: None,
+            saved_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn the_save_diagnostics_button_owns_its_own_nav_slot() {
+        let app = ArutoApp::new(None);
+        let (address, _star) = address_bar_geometry(1280);
+
+        // The four nav buttons sit right after the tab bar: back, forward,
+        // reload, then save diagnostics.
+        let save_x = TAB_BAR_WIDTH as f32 + 3.0 * NAV_BUTTON_WIDTH;
+        assert_eq!(
+            app.hit_test_chrome(save_x + 1.0, 12.0),
+            HitTestResult::SaveDiagnosticsButton
+        );
+        assert_eq!(
+            app.hit_test_chrome(save_x + NAV_BUTTON_WIDTH - 1.0, 12.0),
+            HitTestResult::SaveDiagnosticsButton
+        );
+        assert_eq!(
+            app.hit_test_chrome(save_x - 1.0, 12.0),
+            HitTestResult::ReloadButton,
+            "the slot before save is reload"
+        );
+        assert_eq!(
+            app.hit_test_chrome(save_x + NAV_BUTTON_WIDTH + 1.0, 12.0),
+            HitTestResult::AddressBar,
+            "the address bar starts right after the save slot"
+        );
+        assert!(
+            save_x + NAV_BUTTON_WIDTH <= address.x,
+            "the save slot must not overlap the address box"
+        );
+    }
+
+    #[test]
+    fn saving_without_a_navigation_reports_the_address_that_was_never_fetched() {
+        use crate::browser::notifications::take_pending;
+
+        let _ = take_pending();
+        let mut app = app_with_page(crate::page::Page::new("<html></html>", "", 100.0, 100.0));
+        app.address_input = "https://fallback.example.com/page".to_string();
+        // No diagnostics were stored for the tab: the save must fall back to
+        // a report about the address itself, not fail or write a blank one.
+        app.save_diagnostics_for_active_tab();
+
+        let pending = take_pending();
+        assert_eq!(pending.len(), 1, "a successful save raises one toast");
+        assert_eq!(pending[0].title, "Diagnostics saved");
+        let path = std::path::Path::new(&pending[0].body);
+        let text = std::fs::read_to_string(path).expect("the saved report is readable");
+        assert!(
+            text.contains("requested_url: https://fallback.example.com/page"),
+            "the report must name the address that was never fetched: {text}"
+        );
+        assert!(
+            text.contains("status: unknown (no response)"),
+            "no response arrived, so the status must say so: {text}"
+        );
+        assert!(
+            text.contains(
+                "error: No navigation was captured for this tab; nothing was \
+                 fetched for the current address."
+            ),
+            "the fallback report must explain why it is empty: {text}"
+        );
+    }
+
+    #[test]
+    fn saving_writes_the_report_the_navigation_captured() {
+        use crate::browser::notifications::take_pending;
+
+        let _ = take_pending();
+        let mut app = app_with_page(crate::page::Page::new(
+            "<html><body><p>hi</p></body></html>",
+            "",
+            100.0,
+            100.0,
+        ));
+        let tab_id = app.tab_manager.active_tab_id().expect("an active tab");
+        app.diagnostics.insert(
+            tab_id.id(),
+            crate::diagnostics::DiagnosticReport {
+                requested_url: "https://stored.example.com/doc".to_string(),
+                final_url: "https://stored.example.com/doc".to_string(),
+                status: 200,
+                body_size: 42,
+                headers: vec![("cookie".to_string(), "session=SECRET".to_string())],
+                html: "<html><body><p>hi</p></body></html>".to_string(),
+                element_count: Some(3),
+                style_count: Some(0),
+                log_tail: vec!["a line from the log".to_string()],
+                error: None,
+                saved_at: String::new(),
+            },
+        );
+        app.save_diagnostics_for_active_tab();
+
+        let pending = take_pending();
+        assert_eq!(pending.len(), 1, "a successful save raises one toast");
+        assert_eq!(pending[0].title, "Diagnostics saved");
+        let path = std::path::Path::new(&pending[0].body);
+        let text = std::fs::read_to_string(path).expect("the saved report is readable");
+        assert!(
+            text.contains("requested_url: https://stored.example.com/doc"),
+            "the stored report must be the one written: {text}"
+        );
+        assert!(text.contains("status: 200"), "with its real status: {text}");
+        assert!(
+            !text.contains("SECRET"),
+            "the secret header value must be masked in the file: {text}"
+        );
+    }
+
+    #[test]
+    fn closing_a_tab_drops_only_its_own_report() {
+        let mut app = app_with_page(crate::page::Page::new("<html></html>", "", 100.0, 100.0));
+        let first = app.tab_manager.active_tab_id().expect("an active tab");
+        let second = app.tab_manager.create_tab();
+        app.tab_manager.activate_tab(second);
+
+        app.diagnostics.insert(first.id(), blank_report());
+        app.diagnostics.insert(second.id(), blank_report());
+        assert_eq!(app.diagnostics.len(), 2);
+
+        app.close_tab(first);
+        assert!(
+            !app.diagnostics.contains_key(&first.id()),
+            "the closed tab's report must go with it"
+        );
+        assert!(
+            app.diagnostics.contains_key(&second.id()),
+            "the still-open tab keeps its report"
+        );
+    }
+
+    #[test]
+    fn the_s_chord_saves_unless_shift_is_held() {
+        use crate::browser::notifications::take_pending;
+
+        let _ = take_pending();
+        let mut app = app_with_page(crate::page::Page::new("<html></html>", "", 100.0, 100.0));
+        app.address_input = "https://chord.example.com/".to_string();
+
+        // Ctrl+Shift+S is a different chord: it must not save.
+        app.shift_pressed = true;
+        app.on_key_s_chord();
+        assert!(
+            take_pending().is_empty(),
+            "Ctrl+Shift+S must not save diagnostics"
+        );
+
+        // Plain Ctrl+S saves the active tab's diagnostics.
+        app.shift_pressed = false;
+        app.on_key_s_chord();
+        let pending = take_pending();
+        assert_eq!(pending.len(), 1, "Ctrl+S saves and raises one toast");
+        assert_eq!(pending[0].title, "Diagnostics saved");
+        assert!(
+            std::path::Path::new(&pending[0].body).exists(),
+            "the saved file must exist"
+        );
+    }
+
+    #[test]
+    fn an_internal_page_drops_the_report_of_the_page_it_replaced() {
+        let mut app = app_with_page(crate::page::Page::new("<html></html>", "", 100.0, 100.0));
+        let tab_id = app.tab_manager.active_tab_id().expect("an active tab");
+        app.diagnostics.insert(tab_id.id(), blank_report());
+        assert!(app.diagnostics.contains_key(&tab_id.id()));
+
+        // The bookmarks page is built locally, not fetched: the report still
+        // held for the tab describes the *previous* page and must be dropped.
+        app.load_url_internal(BOOKMARKS_URL, false);
+        assert!(
+            app.diagnostics.is_empty(),
+            "navigating to the bookmarks page drops the stale report"
+        );
+
+        // The same for the cookies page.
+        app.diagnostics.insert(tab_id.id(), blank_report());
+        app.load_url_internal(COOKIES_URL, false);
+        assert!(
+            app.diagnostics.is_empty(),
+            "navigating to the cookies page drops the stale report too"
+        );
     }
 }
