@@ -40,6 +40,8 @@ cookie_store = "0.22"
 cookie = "0.18"
 # Character encodings for non-UTF-8 pages (Shift_JIS, EUC-JP, …)
 encoding_rs = "0.8"
+# URL parsing for the diagnostics report (masking userinfo/query values)
+url = "2"
 tokio = { version = "1", features = ["full"] }
 # WebSocket client. Native TLS to match the HTTP client, so one trust store
 # serves both rather than two disagreeing about the same certificate.
@@ -69,5 +71,11 @@ rfd = "0.14"
 boa_engine = "0.19"
 boa_gc = "0.19"
 flate2 = "1"
+
+[dev-dependencies]
+# Build a `reqwest::Response` from a plain `http::Response` in the network
+# tests (into_fetch_result status/header extraction) without a live server.
+http = "1"
+
 [features]
 memprof = []

@@ -55,6 +55,12 @@ impl TabId {
     pub fn new(id: u32) -> Self {
         Self(id)
     }
+
+    /// The numeric id, for keying side tables (like the diagnostics store)
+    /// that live outside the tab manager.
+    pub fn id(self) -> u32 {
+        self.0
+    }
 }
 
 impl Tab {

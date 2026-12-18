@@ -43,6 +43,18 @@ pub enum NetworkError {
 /// Max number of external stylesheets to fetch per page.
 const MAX_EXTERNAL_SHEETS: usize = 50;
 
+/// A body smaller than this (bytes) is too small to hold a real document,
+/// so a fetch that small is warned about even when the status looks fine.
+const TINY_BODY_WARN_BYTES: usize = 512;
+
+/// Whether a body is small enough to warrant the tiny-body warning: present,
+/// but under [`TINY_BODY_WARN_BYTES`]. An empty body is a different case —
+/// it is rejected as [`NetworkError::EmptyResponse`] before this point — so
+/// the predicate keeps the two apart for the tests that pin the boundary.
+fn is_tiny_body(body_len: usize) -> bool {
+    body_len > 0 && body_len < TINY_BODY_WARN_BYTES
+}
+
 /// Maximum nesting depth for @import resolution to prevent infinite recursion.
 const MAX_IMPORT_DEPTH: usize = 10;
 
@@ -68,6 +80,15 @@ pub struct FetchResult {
     /// The `Content-Security-Policy` headers the document was served with.
     /// A document may send several, and all of them apply.
     pub csp: Vec<String>,
+    /// The HTTP status the final response came with.
+    pub status: u16,
+    /// Every response header, name and value, in the order they arrived.
+    ///
+    /// Cookie-bearing headers (`Cookie`, `Set-Cookie`) are kept here in full;
+    /// anything that writes them to a report must redact their values first
+    /// (see [`crate::diagnostics::redact_headers`]), so raw session values
+    /// never reach disk.
+    pub headers: Vec<(String, String)>,
 }
 
 /// Decode a response body the way a browser does.
@@ -227,19 +248,22 @@ pub async fn fetch(url: &str) -> Result<FetchResult, NetworkError> {
             // dropping the encryption altogether, and would do it silently.
             if security::is_certificate_error(&e) {
                 let host = security::host_of(url).unwrap_or_else(|| url.to_string());
-                log::warn!("certificate error for {host}: {e}");
-                return Err(NetworkError::Certificate {
-                    host,
-                    detail: e.to_string(),
-                });
+                // Mask at the source: `without_url()` drops the request URL
+                // from the error text but keeps the source chain, so neither
+                // the log nor the report's `detail` ever sees the full URL.
+                let detail = e.without_url().to_string();
+                log::warn!("certificate error for {host}: {detail}");
+                return Err(NetworkError::Certificate { host, detail });
             }
 
             if url.starts_with("https://") {
                 let http_url = format!("http://{}", &url[8..]);
+                // `e` is moved into the error below, so it cannot be consumed
+                // with `without_url()` here: mask the formatted text instead.
                 log::info!(
-                    "HTTPS fetch failed ({:?}), attempting HTTP fallback: {}",
-                    e,
-                    http_url
+                    "HTTPS fetch failed ({}), attempting HTTP fallback: {}",
+                    crate::diagnostics::mask_error_text(&format!("{e:?}")),
+                    crate::diagnostics::mask_url(&http_url)
                 );
                 if let Ok(response) = client
                     .get(&http_url)
@@ -293,11 +317,12 @@ pub async fn post_form(
         Err(e) => {
             if security::is_certificate_error(&e) {
                 let host = security::host_of(url).unwrap_or_else(|| url.to_string());
-                log::warn!("certificate error for {host}: {e}");
-                return Err(NetworkError::Certificate {
-                    host,
-                    detail: e.to_string(),
-                });
+                // Mask at the source: `without_url()` drops the request URL
+                // from the error text but keeps the source chain, so neither
+                // the log nor the report's `detail` ever sees the full URL.
+                let detail = e.without_url().to_string();
+                log::warn!("certificate error for {host}: {detail}");
+                return Err(NetworkError::Certificate { host, detail });
             }
             Err(NetworkError::Http(e))
         }
@@ -348,22 +373,58 @@ async fn into_fetch_result(response: reqwest::Response) -> Result<FetchResult, N
         .map(|v| v.to_string())
         .collect();
 
+    // Every response header, for diagnostics. Collected before the body is
+    // consumed; values are redacted at render time, not here, so the
+    // in-memory value stays intact for anything that needs it.
+    let headers: Vec<(String, String)> = response
+        .headers()
+        .iter()
+        .map(|(name, value)| {
+            (
+                name.as_str().to_string(),
+                String::from_utf8_lossy(value.as_bytes()).into_owned(),
+            )
+        })
+        .collect();
+
     // Take the raw bytes rather than `Response::text()`: the encoding may only
     // be declared in a `<meta>` tag, which reqwest does not look at.
     let bytes = response.bytes().await?;
     let (content, encoding) = decode_body(&bytes, content_type.as_deref());
 
+    // What came back, on the record: status and body size for every fetch,
+    // so a blank page can be told apart from a stub by the log alone. The
+    // logged URL is masked (finding 2): userinfo and query values can carry
+    // session tokens, and the log ends up in the saved report.
+    let log_url = crate::diagnostics::mask_url(&final_url);
+    log::info!(
+        "{log_url} answered HTTP {} with {} body bytes",
+        status.as_u16(),
+        bytes.len()
+    );
+
     if content.trim().is_empty() {
-        let detail = empty_response_detail(&final_url, status.as_u16(), waf_challenge.as_deref());
+        let detail = empty_response_detail(&log_url, status.as_u16(), waf_challenge.as_deref());
         log::warn!("{detail}");
         return Err(NetworkError::EmptyResponse(detail));
     }
 
+    // A body this small cannot hold a real document: whatever the status
+    // says, the server sent a stub, and the page will look blank.
+    if is_tiny_body(bytes.len()) {
+        log::warn!(
+            "{log_url} answered HTTP {} with only {} body bytes \
+             (under {TINY_BODY_WARN_BYTES}): too small for a real page",
+            status.as_u16(),
+            bytes.len()
+        );
+    }
+
     if !status.is_success() {
-        log::warn!("{final_url} returned HTTP {status}; rendering the body anyway");
+        log::warn!("{log_url} returned HTTP {status}; rendering the body anyway");
     }
     if encoding != "UTF-8" {
-        log::info!("{final_url} decoded as {encoding}");
+        log::info!("{log_url} decoded as {encoding}");
     }
 
     Ok(FetchResult {
@@ -371,6 +432,8 @@ async fn into_fetch_result(response: reqwest::Response) -> Result<FetchResult, N
         final_url,
         encoding,
         csp,
+        status: status.as_u16(),
+        headers,
     })
 }
 
@@ -625,6 +688,31 @@ fn browser_default_headers() -> reqwest::header::HeaderMap {
 /// How many redirects to follow before giving up.
 pub const MAX_REDIRECTS: usize = 10;
 
+/// A redirect policy that logs every hop, then behaves exactly like
+/// [`reqwest::redirect::Policy::limited`].
+///
+/// reqwest only exposes the final URL of a redirect chain, so without this
+/// the path a load took — which for a bot check is often the whole story —
+/// would be invisible after the fact. Each hop is logged as it happens, and
+/// the diagnostics report carries the tail of the log, so the full path ends
+/// up in the saved report.
+fn logging_redirect_policy() -> reqwest::redirect::Policy {
+    let limited = reqwest::redirect::Policy::limited(MAX_REDIRECTS);
+    reqwest::redirect::Policy::custom(move |attempt| {
+        let from = attempt.previous().last().map_or("", |url| url.as_str());
+        // Masked for the same reason as the fetch log (finding 2): the
+        // redirect path lands in the saved report, and a hop URL can carry
+        // credentials or session values in its userinfo or query.
+        let log_from = crate::diagnostics::mask_url(from);
+        let log_to = crate::diagnostics::mask_url(attempt.url().as_str());
+        log::info!(
+            "redirect hop: {log_from} -> {log_to} (HTTP {})",
+            attempt.status().as_u16()
+        );
+        limited.redirect(attempt)
+    })
+}
+
 /// The cookie jar shared by every request.
 ///
 /// Cookies belong to an origin, not to a tab, so one jar for the process is
@@ -662,7 +750,7 @@ static HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
         .user_agent(USER_AGENT)
         .default_headers(browser_default_headers())
         .cookie_provider(COOKIE_JAR.clone())
-        .redirect(reqwest::redirect::Policy::limited(MAX_REDIRECTS))
+        .redirect(logging_redirect_policy())
         .build()
         .expect("Failed to build global HTTP client")
 });
@@ -683,7 +771,7 @@ static INSECURE_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
         .user_agent(USER_AGENT)
         .default_headers(browser_default_headers())
         .cookie_provider(COOKIE_JAR.clone())
-        .redirect(reqwest::redirect::Policy::limited(MAX_REDIRECTS))
+        .redirect(logging_redirect_policy())
         .danger_accept_invalid_certs(true)
         .build()
         .expect("Failed to build the certificate-exception HTTP client")
@@ -716,7 +804,7 @@ static ANON_HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder()
         .user_agent(USER_AGENT)
         .default_headers(browser_default_headers())
-        .redirect(reqwest::redirect::Policy::limited(MAX_REDIRECTS))
+        .redirect(logging_redirect_policy())
         .build()
         .expect("Failed to build the anonymous HTTP client")
 });
@@ -728,7 +816,7 @@ static ANON_INSECURE_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder()
         .user_agent(USER_AGENT)
         .default_headers(browser_default_headers())
-        .redirect(reqwest::redirect::Policy::limited(MAX_REDIRECTS))
+        .redirect(logging_redirect_policy())
         .danger_accept_invalid_certs(true)
         .build()
         .expect("Failed to build the certificate-exception anonymous HTTP client")
@@ -870,7 +958,8 @@ pub async fn fetch_cors(
 
     if !security::cors_allows_anonymous(document_url, &final_url, allow_origin.as_deref()) {
         return Err(NetworkError::Blocked(format!(
-            "{final_url} was refused by CORS (Access-Control-Allow-Origin: {})",
+            "{} was refused by CORS (Access-Control-Allow-Origin: {})",
+            crate::diagnostics::mask_url(&final_url),
             allow_origin.as_deref().unwrap_or("absent")
         )));
     }
@@ -905,7 +994,7 @@ pub async fn get_with_cache(
     if let Some(entry) = &cached {
         match cache::decide(&entry.policy, entry.age()) {
             cache::CacheDecision::Fresh => {
-                log::debug!("cache hit: {url}");
+                log::debug!("cache hit: {}", crate::diagnostics::mask_url(url));
                 return Ok(CachedFetch {
                     bytes: entry.body.clone(),
                     content_type: entry.content_type.clone(),
@@ -936,7 +1025,7 @@ pub async fn get_with_cache(
 
     if status == reqwest::StatusCode::NOT_MODIFIED {
         if let Some(entry) = cached {
-            log::debug!("cache revalidated: {url}");
+            log::debug!("cache revalidated: {}", crate::diagnostics::mask_url(url));
             cache::refresh(url);
             return Ok(CachedFetch {
                 bytes: entry.body,
@@ -1043,7 +1132,10 @@ pub async fn fetch_image(url: &str) -> Result<Vec<u8>, NetworkError> {
                 if *wait == 0 {
                     break;
                 }
-                log::debug!("rate limited, waiting {wait}ms: {url}");
+                log::debug!(
+                    "rate limited, waiting {wait}ms: {}",
+                    crate::diagnostics::mask_url(url)
+                );
                 tokio::time::sleep(std::time::Duration::from_millis(*wait)).await;
             }
             // Any other answer is the server's final word.
@@ -1130,7 +1222,10 @@ pub async fn resolve_imports(
 
         // Skip already-visited URLs (prevents circular imports)
         if visited.contains(&resolved_url) {
-            log::info!("Skipping already-visited @import URL: {}", resolved_url);
+            log::info!(
+                "Skipping already-visited @import URL: {}",
+                crate::diagnostics::mask_url(&resolved_url)
+            );
             continue;
         }
 
@@ -1140,7 +1235,7 @@ pub async fn resolve_imports(
             Ok(content) => {
                 log::info!(
                     "Fetched @import stylesheet: {} ({} bytes)",
-                    resolved_url,
+                    crate::diagnostics::mask_url(&resolved_url),
                     content.len()
                 );
                 // Recursively resolve imports in the fetched content via Box::pin
@@ -1151,9 +1246,9 @@ pub async fn resolve_imports(
             }
             Err(e) => {
                 log::warn!(
-                    "Failed to fetch @import stylesheet {}: {:?}",
-                    resolved_url,
-                    e
+                    "Failed to fetch @import stylesheet {}: {}",
+                    crate::diagnostics::mask_url(&resolved_url),
+                    crate::diagnostics::mask_error_text(&format!("{e:?}"))
                 );
             }
         }
@@ -1313,13 +1408,17 @@ pub async fn fetch_style_sources(
                 Ok(content) => {
                     log::info!(
                         "Fetched external stylesheet: {} ({} bytes)",
-                        url_clone,
+                        crate::diagnostics::mask_url(&url_clone),
                         content.len()
                     );
                     Some(content)
                 }
                 Err(e) => {
-                    log::warn!("Failed to fetch external stylesheet {}: {:?}", url_clone, e);
+                    log::warn!(
+                        "Failed to fetch external stylesheet {}: {}",
+                        crate::diagnostics::mask_url(&url_clone),
+                        crate::diagnostics::mask_error_text(&format!("{e:?}"))
+                    );
                     None
                 }
             }
@@ -1959,9 +2058,13 @@ mod tests {
             final_url: "https://example.com".to_string(),
             encoding: "UTF-8",
             csp: Vec::new(),
+            status: 200,
+            headers: vec![("content-type".to_string(), "text/html".to_string())],
         };
         assert_eq!(fr.content, "hello");
         assert_eq!(fr.final_url, "https://example.com");
+        assert_eq!(fr.status, 200);
+        assert_eq!(fr.headers, vec![("content-type".to_string(), "text/html".to_string())]);
     }
 
     #[test]
@@ -2155,5 +2258,179 @@ mod tests {
             resolve_url("https://example.com", "https://cdn.example.com/image.jpg"),
             "https://cdn.example.com/image.jpg"
         );
+    }
+
+    // ------ Diagnostics: the tiny-body boundary, the fetch result, the
+    // ------ redirect cap (task browserenginetest-20261218-003, finding 6)
+
+    /// The tiny-body warning covers exactly the lengths under
+    /// [`TINY_BODY_WARN_BYTES`], pinned at both ends so a change to the
+    /// threshold or the comparison cannot silently widen or narrow it. An
+    /// empty body never reaches the warning in the real flow — it is rejected
+    /// as [`NetworkError::EmptyResponse`] first — but the predicate keeps 0
+    /// out of the warning range regardless.
+    #[test]
+    fn the_tiny_body_warning_covers_exactly_the_lengths_under_the_threshold() {
+        assert!(
+            is_tiny_body(TINY_BODY_WARN_BYTES - 1),
+            "one byte under the threshold is a stub"
+        );
+        assert!(
+            !is_tiny_body(TINY_BODY_WARN_BYTES),
+            "a body of exactly the threshold size is not a stub"
+        );
+        assert!(
+            !is_tiny_body(TINY_BODY_WARN_BYTES + 1),
+            "a body over the threshold is not a stub"
+        );
+        assert!(
+            !is_tiny_body(0),
+            "an empty body is the EmptyResponse case, not the tiny-body one"
+        );
+    }
+
+    /// The status and every response header must survive the trip into a
+    /// [`FetchResult`]: the diagnostics report shows both, and a readable
+    /// 404 page is rendered like any other document rather than rejected.
+    /// Built from a plain `http::Response` so the test needs no server.
+    #[tokio::test]
+    async fn into_fetch_result_carries_the_status_and_every_header() {
+        let response = reqwest::Response::from(
+            http::Response::builder()
+                .status(404)
+                .header("content-type", "text/html")
+                .header("x-amzn-waf-action", "Challenge")
+                .body("<html>not found</html>".to_string())
+                .expect("a valid response"),
+        );
+
+        let result = into_fetch_result(response)
+            .await
+            .expect("a readable body is never an error, 404 or not");
+        assert_eq!(result.status, 404);
+        assert_eq!(result.content, "<html>not found</html>");
+
+        let headers: Vec<(&str, &str)> = result
+            .headers
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
+        assert!(
+            headers.contains(&("content-type", "text/html")),
+            "the content type must be on the record, got: {headers:?}"
+        );
+        assert!(
+            headers.contains(&("x-amzn-waf-action", "Challenge")),
+            "every response header is collected for diagnostics, got: {headers:?}"
+        );
+    }
+
+    /// An empty body is the one case that cannot be rendered, so it is the
+    /// one case that is an error — even when the status looks fine.
+    #[tokio::test]
+    async fn into_fetch_result_rejects_an_empty_body() {
+        let response = reqwest::Response::from(
+            http::Response::builder()
+                .status(200)
+                .header("content-type", "text/html")
+                .body(String::new())
+                .expect("a valid response"),
+        );
+
+        let result = into_fetch_result(response).await;
+        match result {
+            Err(NetworkError::EmptyResponse(detail)) => {
+                assert!(
+                    detail.contains("empty body"),
+                    "the detail must say what happened, got: {detail}"
+                );
+            }
+            Ok(fetched) => {
+                panic!("expected EmptyResponse, got a result for {}", fetched.final_url)
+            }
+            Err(other) => panic!("expected EmptyResponse, got: {other:?}"),
+        }
+    }
+
+    /// The logging policy still enforces the redirect cap: a server that
+    /// keeps answering 302 gets exactly [`MAX_REDIRECTS`] hops, then the
+    /// fetch fails with a redirect error. A fresh client (no shared cookie
+    /// jar) and a plain TCP listener keep the test independent of every
+    /// other client in this module.
+    #[tokio::test]
+    async fn the_redirect_policy_stops_at_the_maximum_number_of_hops() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind a local port");
+        let addr = listener.local_addr().expect("local address");
+
+        let served = Arc::new(AtomicUsize::new(0));
+        let server_served = Arc::clone(&served);
+        let server = tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+
+            async fn request_of(socket: &mut tokio::net::TcpStream) -> String {
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 1024];
+                loop {
+                    let n = socket.read(&mut chunk).await.expect("read");
+                    if n == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&chunk[..n]);
+                    if request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                String::from_utf8_lossy(&request).into_owned()
+            }
+
+            // One 302 per request the policy allows: the initial request
+            // plus MAX_REDIRECTS followed hops, each pointing at the next.
+            // Counted before answering, so once the client has seen the
+            // last response, every count below has certainly happened.
+            // Each request is read to its end before the socket drops: a
+            // socket dropped with an unread request gets reset on Windows,
+            // which surfaces as ConnectionAborted on the client side.
+            for hop in 0..=MAX_REDIRECTS {
+                let (mut socket, _) = listener.accept().await.expect("accept");
+                let request = request_of(&mut socket).await;
+                assert!(
+                    request.starts_with("GET "),
+                    "every hop is a plain GET, got:\n{request}"
+                );
+                server_served.fetch_add(1, Ordering::SeqCst);
+                let response = format!(
+                    "HTTP/1.1 302 Found\r\n\
+                     location: /hop-{hop}\r\n\
+                     content-length: 0\r\n\
+                     connection: close\r\n\r\n"
+                );
+                socket.write_all(response.as_bytes()).await.expect("write");
+                socket.flush().await.expect("flush");
+                drop(socket);
+            }
+        });
+
+        let client = reqwest::Client::builder()
+            .redirect(logging_redirect_policy())
+            .build()
+            .expect("a client");
+        let err = client
+            .get(format!("http://{addr}/start"))
+            .send()
+            .await
+            .expect_err("the policy must stop the walk");
+        assert!(err.is_redirect(), "expected a redirect error, got: {err:?}");
+        assert_eq!(
+            served.load(Ordering::SeqCst),
+            MAX_REDIRECTS + 1,
+            "the server must have answered exactly the initial request plus the allowed hops"
+        );
+
+        server.abort();
     }
 }

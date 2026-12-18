@@ -223,7 +223,7 @@ fn find_bar_geometry(win_w: u32) -> crate::layout::Rect {
 /// separately computed numbers before, which is how a button ends up not being
 /// where it looks like it is.
 fn address_bar_geometry(win_w: u32) -> (crate::layout::Rect, crate::layout::Rect) {
-    let nav_end = TAB_BAR_WIDTH as f32 + NAV_BUTTON_WIDTH * 3.0;
+    let nav_end = TAB_BAR_WIDTH as f32 + NAV_BUTTON_WIDTH * 4.0;
     let inner_height = ADDRESS_BAR_HEIGHT as f32 - ADDRESS_BOX_MARGIN * 2.0;
 
     let star = crate::layout::Rect::new(
@@ -327,6 +327,11 @@ pub struct ArutoApp {
     /// Whether the window has moved or resized since its geometry was last
     /// read. See [`Self::record_window_geometry`] for why the read waits.
     window_geometry_stale: bool,
+    /// Diagnostic reports captured per tab, keyed by tab id. A report holds
+    /// what the network actually served for the tab's current document, so a
+    /// blank or broken page can be diagnosed after the fact. The entry is
+    /// replaced on every navigation and dropped when its tab closes.
+    diagnostics: std::collections::HashMap<u32, crate::diagnostics::DiagnosticReport>,
 }
 
 /// When the app goes away, every page's scripts and callbacks go with it.
@@ -640,6 +645,7 @@ impl ArutoApp {
             collapsed_bookmark_folders: std::collections::HashSet::new(),
             bookmark_scroll: 0.0,
             hovered_bookmark_row: None,
+            diagnostics: std::collections::HashMap::new(),
             find_bar: FindBar::default(),
             window_geometry: crate::browser::window_state::WindowGeometry::load(),
             window_geometry_stale: false,
@@ -668,6 +674,8 @@ enum HitTestResult {
     ForwardButton,
     /// Clicked on Reload Button
     ReloadButton,
+    /// Clicked on Save Diagnostics Button
+    SaveDiagnosticsButton,
     /// Clicked on the thumb of one axis's scrollbar
     ScrollbarThumb(Axis),
     /// Clicked on the track of one axis's scrollbar
@@ -920,7 +928,7 @@ impl ArutoApp {
             a: 1.0,
         });
 
-        // Navigation buttons (Back, Forward, Reload)
+        // Navigation buttons (Back, Forward, Reload, Save diagnostics)
         let mut curr_x = TAB_BAR_WIDTH as f32;
 
         // Back button
@@ -958,6 +966,23 @@ impl ArutoApp {
         curr_x += NAV_BUTTON_WIDTH;
 
         // Reload button
+        rects.push(layout_to_clip(
+            curr_x,
+            0.0,
+            NAV_BUTTON_WIDTH,
+            ADDRESS_BAR_HEIGHT as f32,
+            window_width as f32,
+            window_height as f32,
+        ));
+        colors.push(ColorF {
+            r: 55.0 / 255.0,
+            g: 55.0 / 255.0,
+            b: 60.0 / 255.0,
+            a: 1.0,
+        });
+        curr_x += NAV_BUTTON_WIDTH;
+
+        // Save diagnostics button
         rects.push(layout_to_clip(
             curr_x,
             0.0,
@@ -1206,7 +1231,8 @@ impl ArutoApp {
             }
         }
 
-        // Navigation buttons (back, forward, reload), drawn as shapes.
+        // Navigation buttons (back, forward, reload, save diagnostics),
+        // drawn as shapes.
         //
         // They used to be typed as `◀ ▶ ↻`, which made each button's
         // appearance depend on the system font covering that character. On this
@@ -1254,6 +1280,19 @@ impl ArutoApp {
         }
 
         crate::render::icons::reload(
+            buffer,
+            win_w,
+            win_h,
+            curr_x + (NAV_BUTTON_WIDTH - icon_size) / 2.0,
+            icon_y,
+            icon_size,
+            enabled,
+        );
+        curr_x += NAV_BUTTON_WIDTH;
+
+        // Always enabled: a page can be blank or errored and still have a
+        // report worth saving, which is exactly when the button is needed.
+        crate::render::icons::save_diagnostics(
             buffer,
             win_w,
             win_h,
@@ -1975,7 +2014,10 @@ impl ArutoApp {
                     self.address_input = target.clone();
                     self.load_url_internal(&target, push_history);
                 }
-                None => log::warn!("no host to grant a certificate exception to in {target}"),
+                None => log::warn!(
+                    "no host to grant a certificate exception to in {}",
+                    crate::diagnostics::mask_url(&target)
+                ),
             }
             return;
         }
@@ -1993,6 +2035,12 @@ impl ArutoApp {
             self.address_input = BOOKMARKS_URL.to_string();
             self.load_page(&html, "");
             self.mark_page_internal(true);
+            // This page was built locally, not fetched, so any report still
+            // held for the tab describes the *previous* page. Drop it: a save
+            // from here must not write those stale diagnostics.
+            if let Some(id) = self.tab_manager.active_tab_id() {
+                self.diagnostics.remove(&id.id());
+            }
             return;
         }
 
@@ -2015,6 +2063,11 @@ impl ArutoApp {
             self.address_input = COOKIES_URL.to_string();
             self.load_page(&html, "");
             self.mark_page_internal(true);
+            // Same as the bookmarks page: built locally, so drop any report
+            // from the previous page rather than let a save write it.
+            if let Some(id) = self.tab_manager.active_tab_id() {
+                self.diagnostics.remove(&id.id());
+            }
             return;
         }
 
@@ -2053,7 +2106,7 @@ impl ArutoApp {
         if !self.may_navigate_to(&submission.url) {
             log::warn!(
                 "refused a form submission to the browser's own page: {}",
-                submission.url
+                crate::diagnostics::mask_url(&submission.url)
             );
             return;
         }
@@ -2068,7 +2121,7 @@ impl ArutoApp {
                 };
                 log::info!(
                     "POST {} ({} bytes of form data)",
-                    submission.url,
+                    crate::diagnostics::mask_url(&submission.url),
                     submission.body.len()
                 );
                 let post = PostBody {
@@ -2097,6 +2150,11 @@ impl ArutoApp {
             renderer.window().request_redraw();
         }
 
+        // The tab this navigation will load into. The diagnostics report
+        // captured below is stored under its id, and the save button looks it
+        // up by the same id later.
+        let diag_tab = self.tab_manager.active_tab_id();
+
         // Fetch HTML
         let fetched = match &post {
             Some(post) => crate::network::post_form(url, &post.body, &post.referrer).await,
@@ -2116,11 +2174,38 @@ impl ArutoApp {
                 // must not be able to make.
                 self.mark_page_internal(true);
                 self.tab_manager.set_active_tab_loading(false);
+                // The fetch never completed, so there is no status, no body
+                // and no HTML to report — only where the navigation aimed and
+                // why it could not go there.
+                self.store_diagnostics(
+                    diag_tab,
+                    crate::diagnostics::DiagnosticReport {
+                        requested_url: url.to_string(),
+                        final_url: String::new(),
+                        status: 0,
+                        body_size: 0,
+                        headers: Vec::new(),
+                        html: String::new(),
+                        element_count: None,
+                        style_count: None,
+                        log_tail: Vec::new(),
+                        error: Some(format!("certificate error for {host}: {detail}")),
+                        saved_at: String::new(),
+                    },
+                );
                 return;
             }
             Err(e) => {
-                log::error!("Failed to fetch {}: {:?}", url, e);
-                let err_str = format!("{:?}", e);
+                // The URL is masked here once, for both the log and the text
+                // that ends up in the diagnostics report; the classification
+                // keywords below come from the error's source chain, not from
+                // the URL, so they survive the masking.
+                let err_str = crate::diagnostics::mask_error_text(&format!("{e:?}"));
+                log::error!(
+                    "Failed to fetch {}: {}",
+                    crate::diagnostics::mask_url(url),
+                    err_str
+                );
                 // An empty body is a distinct failure from a transport error:
                 // the server answered fine, it just sent nothing to render.
                 // Reporting it as "connection failed" would send the user
@@ -2269,16 +2354,44 @@ impl ArutoApp {
                     .await;
                 self.mark_page_internal(true);
                 self.tab_manager.set_active_tab_loading(false);
+                // Same as the certificate path: the answer never arrived as a
+                // document, so the report carries the requested URL and the
+                // error, and nothing else.
+                self.store_diagnostics(
+                    diag_tab,
+                    crate::diagnostics::DiagnosticReport {
+                        requested_url: url.to_string(),
+                        final_url: String::new(),
+                        status: 0,
+                        body_size: 0,
+                        headers: Vec::new(),
+                        html: String::new(),
+                        element_count: None,
+                        style_count: None,
+                        log_tail: Vec::new(),
+                        error: Some(err_str),
+                        saved_at: String::new(),
+                    },
+                );
                 return;
             }
         };
+
+        // What the diagnostics report needs from this answer is taken before
+        // the fields below are moved into the page pipeline.
+        let diag_status = fetch_result.status;
+        let diag_headers = fetch_result.headers;
 
         let final_url = fetch_result.final_url;
         let html = fetch_result.content;
 
         // Log redirect if the final URL differs from the requested URL
         if final_url != url {
-            log::info!("Redirected: {} -> {}", url, final_url);
+            log::info!(
+                "Redirected: {} -> {}",
+                crate::diagnostics::mask_url(url),
+                crate::diagnostics::mask_url(&final_url)
+            );
         }
 
         // Update tab URL and history
@@ -2297,7 +2410,10 @@ impl ArutoApp {
         policies.extend(crate::network::security::meta_csp(&html));
         let csp = crate::network::security::Csp::parse(&policies);
         if !csp.is_empty() {
-            log::info!("{final_url} declares a Content-Security-Policy");
+            log::info!(
+                "{} declares a Content-Security-Policy",
+                crate::diagnostics::mask_url(&final_url)
+            );
         }
 
         // Fetch all CSS (inline + external stylesheets) concurrently. The
@@ -2307,7 +2423,10 @@ impl ArutoApp {
         let sources = crate::network::fetch_style_sources(&final_url, &html, &csp)
             .await
             .unwrap_or_else(|e| {
-                log::warn!("Failed to fetch external CSS: {:?}", e);
+                log::warn!(
+                    "Failed to fetch external CSS: {}",
+                    crate::diagnostics::mask_error_text(&format!("{e:?}"))
+                );
                 Vec::new()
             });
         let css = if sources.is_empty() {
@@ -2327,6 +2446,123 @@ impl ArutoApp {
             .await;
         self.mark_page_internal(false);
         self.tab_manager.set_active_tab_loading(false);
+
+        // The report for this navigation is kept for the save button: where
+        // the navigation aimed, where it ended up, what came back, and the
+        // document itself. Element and style counts are filled in at save
+        // time from the page that is now loaded.
+        self.store_diagnostics(
+            diag_tab,
+            crate::diagnostics::DiagnosticReport {
+                requested_url: url.to_string(),
+                final_url: final_url.clone(),
+                status: diag_status,
+                body_size: html.len(),
+                headers: diag_headers,
+                html: html.clone(),
+                element_count: None,
+                style_count: None,
+                log_tail: Vec::new(),
+                error: None,
+                saved_at: String::new(),
+            },
+        );
+    }
+
+    /// Keeps a navigation report under the tab it belongs to, so the save
+    /// button can find it later. Without an active tab the report is dropped:
+    /// there is no window to show its diagnostics in.
+    fn store_diagnostics(
+        &mut self,
+        tab: Option<crate::browser::tab::TabId>,
+        report: crate::diagnostics::DiagnosticReport,
+    ) {
+        if let Some(tab) = tab {
+            self.diagnostics.insert(tab.id(), report);
+        }
+    }
+
+    /// The Ctrl+S chord: save the active tab's diagnostics.
+    ///
+    /// Ctrl+Shift+S is a different chord and is deliberately not treated as a
+    /// save here, so the handler returns early while Shift is held. Releasing
+    /// the address-bar focus and recomposing first makes the save button and
+    /// address bar repaint to match the new focus state; without the
+    /// recompose the window keeps showing the stale focus until the next
+    /// unrelated redraw.
+    fn on_key_s_chord(&mut self) {
+        if self.shift_pressed {
+            return;
+        }
+        self.is_address_focused = false;
+        self.recompose();
+        self.save_diagnostics_for_active_tab();
+    }
+
+    /// Writes the active tab's diagnostics to a file and shows where they
+    /// went.
+    ///
+    /// This works on pages that failed to render too: the report was captured
+    /// during navigation, so it holds what the server actually returned even
+    /// when parsing failed or the document came out blank. The element and
+    /// style counts, the log tail and the save time are read from the live
+    /// state now; a page that never loaded contributes no counts.
+    fn save_diagnostics_for_active_tab(&mut self) {
+        use crate::browser::notifications::{Notification, raise};
+
+        let mut report = self
+            .tab_manager
+            .active_tab_id()
+            .and_then(|id| self.diagnostics.get(&id.id()).cloned())
+            .unwrap_or_else(|| crate::diagnostics::DiagnosticReport {
+                requested_url: self.address_input.clone(),
+                final_url: String::new(),
+                status: 0,
+                body_size: 0,
+                headers: Vec::new(),
+                html: String::new(),
+                element_count: None,
+                style_count: None,
+                log_tail: Vec::new(),
+                error: Some(
+                    "No navigation was captured for this tab; nothing was \
+                     fetched for the current address."
+                        .to_string(),
+                ),
+                saved_at: String::new(),
+            });
+
+        report.saved_at = crate::diagnostics::utc_timestamp();
+        report.log_tail = crate::diagnostics::log_tail();
+        if let Some(page) = self.tab_manager.get_active_tab_page() {
+            let nodes = page.arena.nodes.borrow();
+            report.element_count = Some(nodes.iter().filter(|n| n.is_element()).count());
+            report.style_count = Some(
+                nodes
+                    .iter()
+                    .filter(|n| n.tag_name().map(|t| t.as_ref() == "style").unwrap_or(false))
+                    .count(),
+            );
+        }
+
+        match crate::diagnostics::save_report(&report) {
+            Ok(path) => {
+                log::info!("Diagnostics saved to {}", path.display());
+                raise(Notification {
+                    title: "Diagnostics saved".to_string(),
+                    body: path.display().to_string(),
+                    origin: "aruto".to_string(),
+                });
+            }
+            Err(err) => {
+                log::error!("Failed to save diagnostics: {}", err);
+                raise(Notification {
+                    title: "Failed to save diagnostics".to_string(),
+                    body: err.to_string(),
+                    origin: "aruto".to_string(),
+                });
+            }
+        }
     }
 
     /// Download and register the fonts a page's `@font-face` rules declare.
@@ -2430,7 +2666,11 @@ impl ArutoApp {
         let fetched = match crate::network::fetch(url).await {
             Ok(fetched) => fetched,
             Err(error) => {
-                log::warn!("failed to fetch framed document {url}: {error:?}");
+                log::warn!(
+                    "failed to fetch framed document {}: {}",
+                    crate::diagnostics::mask_url(url),
+                    crate::diagnostics::mask_error_text(&format!("{error:?}"))
+                );
                 return None;
             }
         };
@@ -2505,16 +2745,29 @@ impl ArutoApp {
                         if let Ok(img) = image::load_from_memory(&bytes) {
                             let rgba = img.to_rgba8();
                             let (iw, ih) = rgba.dimensions();
-                            log::info!("Decoded image: {} ({}x{})", src, iw, ih);
+                            log::info!(
+                                "Decoded image: {} ({}x{})",
+                                crate::diagnostics::mask_url(&src),
+                                iw,
+                                ih
+                            );
                             Ok((src, rgba.into_raw(), iw, ih))
                         } else if let Ok(svg_str) = std::str::from_utf8(&bytes) {
                             if let Some((rgba, iw, ih)) =
                                 crate::render::render_svg_to_rgba(svg_str, req_w, req_h)
                             {
-                                log::info!("Rendered SVG: {} ({}x{})", src, iw, ih);
+                                log::info!(
+                                    "Rendered SVG: {} ({}x{})",
+                                    crate::diagnostics::mask_url(&src),
+                                    iw,
+                                    ih
+                                );
                                 Ok((src, rgba, iw, ih))
                             } else {
-                                log::warn!("Failed to render SVG: {}", src);
+                                log::warn!(
+                                    "Failed to render SVG: {}",
+                                    crate::diagnostics::mask_url(&src)
+                                );
                                 Err((src, req_w, req_h))
                             }
                         } else {
@@ -2522,7 +2775,11 @@ impl ArutoApp {
                         }
                     }
                     Err(e) => {
-                        log::warn!("image fetch failed: {src} ({e})");
+                        log::warn!(
+                            "image fetch failed: {} ({})",
+                            crate::diagnostics::mask_url(&src),
+                            crate::diagnostics::mask_error_text(&format!("{e}"))
+                        );
                         Err((src, req_w, req_h))
                     }
                 }
@@ -2670,18 +2927,29 @@ impl ArutoApp {
                 {
                     Ok(bytes) => bytes,
                     Err(e) => {
-                        log::warn!("failed to fetch web font {resolved}: {e}");
+                        log::warn!(
+                            "failed to fetch web font {}: {}",
+                            crate::diagnostics::mask_url(&resolved),
+                            crate::diagnostics::mask_error_text(&format!("{e}"))
+                        );
                         continue;
                     }
                 };
 
                 match font_data::to_sfnt(bytes) {
                     Ok(sfnt) => {
-                        log::info!("registered web font '{}' from {resolved}", face.family);
+                        log::info!(
+                            "registered web font '{}' from {}",
+                            face.family,
+                            crate::diagnostics::mask_url(&resolved)
+                        );
                         crate::render::text::register_web_font(&face.family, sfnt);
                         break;
                     }
-                    Err(e) => log::info!("web font {resolved} unusable: {e}"),
+                    Err(e) => log::info!(
+                        "web font {} unusable: {e}",
+                        crate::diagnostics::mask_url(&resolved)
+                    ),
                 }
             }
         }
@@ -3380,6 +3648,11 @@ impl ArutoApp {
                     return HitTestResult::ReloadButton;
                 }
                 curr_x += NAV_BUTTON_WIDTH;
+                // Save diagnostics button
+                if x >= curr_x && x < curr_x + NAV_BUTTON_WIDTH {
+                    return HitTestResult::SaveDiagnosticsButton;
+                }
+                curr_x += NAV_BUTTON_WIDTH;
                 // Bookmark star, then the address bar input box
                 let (_, star) = address_bar_geometry(win_w);
                 if x >= star.x {
@@ -3541,6 +3814,9 @@ impl ArutoApp {
             crate::js::dom::set_page_url("");
         }
         self.tab_manager.close_tab(tab_id);
+        // Tab ids are never reused, so dropping this tab's diagnostics here
+        // cannot remove a later tab's report.
+        self.diagnostics.remove(&tab_id.id());
         if self.tab_manager.active_tab_id().is_none() {
             let new_id = self.tab_manager.create_tab();
             self.tab_manager.activate_tab(new_id);
@@ -3953,7 +4229,10 @@ impl ArutoApp {
         };
         if let RowKind::Bookmark { url } = row.kind {
             self.bookmarks.toggle(&url, "");
-            log::info!("removed the bookmark for {url}");
+            log::info!(
+                "removed the bookmark for {}",
+                crate::diagnostics::mask_url(&url)
+            );
             self.recompose();
         }
     }
@@ -3988,9 +4267,12 @@ impl ArutoApp {
         };
         let (url, title) = (tab.url.clone(), tab.title.clone());
         if self.bookmarks.toggle(&url, &title) {
-            log::info!("bookmarked {url}");
+            log::info!("bookmarked {}", crate::diagnostics::mask_url(&url));
         } else {
-            log::info!("removed the bookmark for {url}");
+            log::info!(
+                "removed the bookmark for {}",
+                crate::diagnostics::mask_url(&url)
+            );
         }
     }
 
@@ -4163,7 +4445,10 @@ impl ArutoApp {
 
         let mut changed = false;
         for wanted in bindings::take_requested() {
-            log::info!("opening WebSocket to {}", wanted.url);
+            log::info!(
+                "opening WebSocket to {}",
+                crate::diagnostics::mask_url(&wanted.url)
+            );
             self.sockets.open(wanted.id, &wanted.url, &runtime);
             changed = true;
         }
@@ -4247,7 +4532,11 @@ impl ArutoApp {
                 .clone()
                 .expect("the channel was just made or already held");
             for wanted in pending {
-                log::info!("XMLHttpRequest {} {}", wanted.method, wanted.url);
+                log::info!(
+                    "XMLHttpRequest {} {}",
+                    wanted.method,
+                    crate::diagnostics::mask_url(&wanted.url)
+                );
                 runtime.spawn(crate::js::xhr::perform(wanted, tx.clone()));
             }
             changed = true;
@@ -4291,7 +4580,11 @@ impl ArutoApp {
                 .clone()
                 .expect("the channel was just made or already held");
             for wanted in pending {
-                log::info!("fetch {} {}", wanted.method, wanted.url);
+                log::info!(
+                    "fetch {} {}",
+                    wanted.method,
+                    crate::diagnostics::mask_url(&wanted.url)
+                );
                 runtime.spawn(crate::js::fetch::perform(wanted, tx.clone()));
             }
             changed = true;
@@ -4551,8 +4844,18 @@ impl ArutoApp {
                 win_w,
                 win_h,
             );
-            text_renderer.rasterize_to_bitmap(
+            // The body is usually the full save path, which is far wider than
+            // the toast. Keep its end (the filename) and ellipsize the head so
+            // the informative part stays on screen; a body that already fits
+            // comes back unchanged.
+            let body = fit_label_from_end(
+                text_renderer,
                 &toast.notification.body,
+                12.0,
+                box_.width - 24.0,
+            );
+            text_renderer.rasterize_to_bitmap(
+                &body,
                 12.0,
                 "sans-serif",
                 [0.75, 0.76, 0.78, fade],
@@ -4803,7 +5106,10 @@ impl ApplicationHandler for ArutoApp {
             if self.renderer.is_some() {
                 if let Some(url) = self.start_url.take() {
                     self.load_url(&url);
-                    log::info!("Loaded startup URL from ARUTO_URL: {}", url);
+                    log::info!(
+                        "Loaded startup URL from ARUTO_URL: {}",
+                        crate::diagnostics::mask_url(&url)
+                    );
                 } else {
                     self.load_page(
                         r#"<html><body>
@@ -5025,6 +5331,10 @@ impl ApplicationHandler for ArutoApp {
                                 HitTestResult::ReloadButton => {
                                     self.is_address_focused = false;
                                     self.reload_active_tab();
+                                }
+                                HitTestResult::SaveDiagnosticsButton => {
+                                    self.is_address_focused = false;
+                                    self.save_diagnostics_for_active_tab();
                                 }
                                 HitTestResult::TabButton(tab_id) => {
                                     // Switching to another tab hands the window
@@ -5259,7 +5569,7 @@ impl ApplicationHandler for ArutoApp {
                                         if let Some(submission) = form_to_submit {
                                             log::info!(
                                                 "Submitting page form to: {}",
-                                                submission.url
+                                                crate::diagnostics::mask_url(&submission.url)
                                             );
                                             self.submit_form(submission);
                                             return;
@@ -5293,14 +5603,15 @@ impl ApplicationHandler for ArutoApp {
                                         } else if let Some(target_url) = link_to_navigate {
                                             if !self.may_navigate_to(&target_url) {
                                                 log::warn!(
-                                                    "refused a link to the browser's own page: {target_url}"
+                                                    "refused a link to the browser's own page: {}",
+                                                    crate::diagnostics::mask_url(&target_url)
                                                 );
                                                 self.recompose();
                                                 return;
                                             }
                                             log::info!(
                                                 "Clicked link, navigating to: {}",
-                                                target_url
+                                                crate::diagnostics::mask_url(&target_url)
                                             );
                                             self.address_input = target_url.clone();
                                             self.load_url(&target_url);
@@ -5682,6 +5993,10 @@ impl ApplicationHandler for ArutoApp {
                                 // Ctrl+R: Reload active Tab
                                 self.reload_active_tab();
                             }
+                            PhysicalKey::Code(KeyCode::KeyS) => {
+                                // Ctrl+S: Save diagnostics for the active tab.
+                                self.on_key_s_chord();
+                            }
                             PhysicalKey::Code(KeyCode::KeyL) => {
                                 // Ctrl+L: Focus address bar
                                 self.is_address_focused = true;
@@ -5905,7 +6220,10 @@ impl ApplicationHandler for ArutoApp {
                         }
 
                         if let Some(submission) = submission {
-                            log::info!("Submitting page form to: {}", submission.url);
+                            log::info!(
+                                "Submitting page form to: {}",
+                                crate::diagnostics::mask_url(&submission.url)
+                            );
                             self.submit_form(submission);
                         } else if changed {
                             self.recompose();
@@ -7123,5 +7441,216 @@ mod tests {
         let empty = page_with_form(r#"<div><input name="q" value=""></div>"#, "  ");
         let input = first_input_of(&empty);
         assert!(form_submission_for(&empty, input, None).is_none());
+    }
+
+    /// An empty report, for tests that only need *something* stored under a
+    /// tab id (the save path reads the real fields; these tests check which
+    /// report is stored, not what it says).
+    fn blank_report() -> crate::diagnostics::DiagnosticReport {
+        crate::diagnostics::DiagnosticReport {
+            requested_url: String::new(),
+            final_url: String::new(),
+            status: 0,
+            body_size: 0,
+            headers: Vec::new(),
+            html: String::new(),
+            element_count: None,
+            style_count: None,
+            log_tail: Vec::new(),
+            error: None,
+            saved_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn the_save_diagnostics_button_owns_its_own_nav_slot() {
+        let app = ArutoApp::new(None);
+        let (address, _star) = address_bar_geometry(1280);
+
+        // The four nav buttons sit right after the tab bar: back, forward,
+        // reload, then save diagnostics.
+        let save_x = TAB_BAR_WIDTH as f32 + 3.0 * NAV_BUTTON_WIDTH;
+        assert_eq!(
+            app.hit_test_chrome(save_x + 1.0, 12.0),
+            HitTestResult::SaveDiagnosticsButton
+        );
+        assert_eq!(
+            app.hit_test_chrome(save_x + NAV_BUTTON_WIDTH - 1.0, 12.0),
+            HitTestResult::SaveDiagnosticsButton
+        );
+        assert_eq!(
+            app.hit_test_chrome(save_x - 1.0, 12.0),
+            HitTestResult::ReloadButton,
+            "the slot before save is reload"
+        );
+        assert_eq!(
+            app.hit_test_chrome(save_x + NAV_BUTTON_WIDTH + 1.0, 12.0),
+            HitTestResult::AddressBar,
+            "the address bar starts right after the save slot"
+        );
+        assert!(
+            save_x + NAV_BUTTON_WIDTH <= address.x,
+            "the save slot must not overlap the address box"
+        );
+    }
+
+    #[test]
+    fn saving_without_a_navigation_reports_the_address_that_was_never_fetched() {
+        use crate::browser::notifications::take_pending;
+
+        let _ = take_pending();
+        let mut app = app_with_page(crate::page::Page::new("<html></html>", "", 100.0, 100.0));
+        app.address_input = "https://fallback.example.com/page".to_string();
+        // No diagnostics were stored for the tab: the save must fall back to
+        // a report about the address itself, not fail or write a blank one.
+        app.save_diagnostics_for_active_tab();
+
+        let pending = take_pending();
+        assert_eq!(pending.len(), 1, "a successful save raises one toast");
+        assert_eq!(pending[0].title, "Diagnostics saved");
+        let path = std::path::Path::new(&pending[0].body);
+        let text = std::fs::read_to_string(path).expect("the saved report is readable");
+        assert!(
+            text.contains("requested_url: https://fallback.example.com/page"),
+            "the report must name the address that was never fetched: {text}"
+        );
+        assert!(
+            text.contains("status: unknown (no response)"),
+            "no response arrived, so the status must say so: {text}"
+        );
+        assert!(
+            text.contains(
+                "error: No navigation was captured for this tab; nothing was \
+                 fetched for the current address."
+            ),
+            "the fallback report must explain why it is empty: {text}"
+        );
+        // The report lives in the shared diagnostics folder; clean it up so
+        // the test does not leave a file behind for the next run to find.
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn saving_writes_the_report_the_navigation_captured() {
+        use crate::browser::notifications::take_pending;
+
+        let _ = take_pending();
+        let mut app = app_with_page(crate::page::Page::new(
+            "<html><body><p>hi</p></body></html>",
+            "",
+            100.0,
+            100.0,
+        ));
+        let tab_id = app.tab_manager.active_tab_id().expect("an active tab");
+        app.diagnostics.insert(
+            tab_id.id(),
+            crate::diagnostics::DiagnosticReport {
+                requested_url: "https://stored.example.com/doc".to_string(),
+                final_url: "https://stored.example.com/doc".to_string(),
+                status: 200,
+                body_size: 42,
+                headers: vec![("cookie".to_string(), "session=SECRET".to_string())],
+                html: "<html><body><p>hi</p></body></html>".to_string(),
+                element_count: Some(3),
+                style_count: Some(0),
+                log_tail: vec!["a line from the log".to_string()],
+                error: None,
+                saved_at: String::new(),
+            },
+        );
+        app.save_diagnostics_for_active_tab();
+
+        let pending = take_pending();
+        assert_eq!(pending.len(), 1, "a successful save raises one toast");
+        assert_eq!(pending[0].title, "Diagnostics saved");
+        let path = std::path::Path::new(&pending[0].body);
+        let text = std::fs::read_to_string(path).expect("the saved report is readable");
+        assert!(
+            text.contains("requested_url: https://stored.example.com/doc"),
+            "the stored report must be the one written: {text}"
+        );
+        assert!(text.contains("status: 200"), "with its real status: {text}");
+        assert!(
+            !text.contains("SECRET"),
+            "the secret header value must be masked in the file: {text}"
+        );
+        // The report lives in the shared diagnostics folder; clean it up so
+        // the test does not leave a file behind for the next run to find.
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn closing_a_tab_drops_only_its_own_report() {
+        let mut app = app_with_page(crate::page::Page::new("<html></html>", "", 100.0, 100.0));
+        let first = app.tab_manager.active_tab_id().expect("an active tab");
+        let second = app.tab_manager.create_tab();
+        app.tab_manager.activate_tab(second);
+
+        app.diagnostics.insert(first.id(), blank_report());
+        app.diagnostics.insert(second.id(), blank_report());
+        assert_eq!(app.diagnostics.len(), 2);
+
+        app.close_tab(first);
+        assert!(
+            !app.diagnostics.contains_key(&first.id()),
+            "the closed tab's report must go with it"
+        );
+        assert!(
+            app.diagnostics.contains_key(&second.id()),
+            "the still-open tab keeps its report"
+        );
+    }
+
+    #[test]
+    fn the_s_chord_saves_unless_shift_is_held() {
+        use crate::browser::notifications::take_pending;
+
+        let _ = take_pending();
+        let mut app = app_with_page(crate::page::Page::new("<html></html>", "", 100.0, 100.0));
+        app.address_input = "https://chord.example.com/".to_string();
+
+        // Ctrl+Shift+S is a different chord: it must not save.
+        app.shift_pressed = true;
+        app.on_key_s_chord();
+        assert!(
+            take_pending().is_empty(),
+            "Ctrl+Shift+S must not save diagnostics"
+        );
+
+        // Plain Ctrl+S saves the active tab's diagnostics.
+        app.shift_pressed = false;
+        app.on_key_s_chord();
+        let pending = take_pending();
+        assert_eq!(pending.len(), 1, "Ctrl+S saves and raises one toast");
+        assert_eq!(pending[0].title, "Diagnostics saved");
+        let path = std::path::Path::new(&pending[0].body);
+        assert!(path.exists(), "the saved file must exist");
+        // The report lives in the shared diagnostics folder; clean it up so
+        // the test does not leave a file behind for the next run to find.
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn an_internal_page_drops_the_report_of_the_page_it_replaced() {
+        let mut app = app_with_page(crate::page::Page::new("<html></html>", "", 100.0, 100.0));
+        let tab_id = app.tab_manager.active_tab_id().expect("an active tab");
+        app.diagnostics.insert(tab_id.id(), blank_report());
+        assert!(app.diagnostics.contains_key(&tab_id.id()));
+
+        // The bookmarks page is built locally, not fetched: the report still
+        // held for the tab describes the *previous* page and must be dropped.
+        app.load_url_internal(BOOKMARKS_URL, false);
+        assert!(
+            app.diagnostics.is_empty(),
+            "navigating to the bookmarks page drops the stale report"
+        );
+
+        // The same for the cookies page.
+        app.diagnostics.insert(tab_id.id(), blank_report());
+        app.load_url_internal(COOKIES_URL, false);
+        assert!(
+            app.diagnostics.is_empty(),
+            "navigating to the cookies page drops the stale report too"
+        );
     }
 }

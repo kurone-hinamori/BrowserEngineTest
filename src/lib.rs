@@ -2,6 +2,7 @@ pub mod animator;
 pub mod app;
 pub mod browser;
 pub mod css;
+pub mod diagnostics;
 pub mod html;
 pub mod js;
 pub mod layout;
@@ -23,7 +24,9 @@ pub mod tests {
 }
 
 fn main() {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    // Same filter as before (RUST_LOG, default `info`), plus the ring buffer
+    // the diagnostics report reads its log tail from.
+    diagnostics::init_logger();
 
     log::info!("aruto starting...");
 
